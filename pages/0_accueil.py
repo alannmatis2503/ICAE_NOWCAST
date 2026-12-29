@@ -1,6 +1,8 @@
 """Page d'accueil — BEAC / ICAE."""
+import re
+
 import streamlit as st
-from config import LOGO_PATH
+from config import LOGO_PATH, etiquette_pays
 
 # ── En-tête ───────────────────────────────────────────────────────────────────
 col_l, col_c, col_r = st.columns([1, 3, 1])
@@ -26,6 +28,11 @@ with col_c:
         unsafe_allow_html=True,
     )
 
+entites = st.session_state["droits"]["entites"]
+if entites:
+    st.markdown("**Vos accès :** " + " · ".join(etiquette_pays(e) for e in entites))
+else:
+    st.warning("Votre compte n'a encore accès à aucun pays. Adressez-vous à l'administrateur.")
 st.divider()
 
 # ── Présentation des modules ───────────────────────────────────────────────────
@@ -40,8 +47,8 @@ MODULES = [
         "num": "Module 1",
         "title": "Calcul ICAE",
         "desc": (
-            "Charge un fichier consolidé pays, calcule l'ICAE mensuel et trimestriel "
-            "avec normalisation base 100, et exporte les résultats au format Excel."
+            "Calcule l'ICAE mensuel et trimestriel d'un pays et les contributions "
+            "sectorielles, puis exporte un classeur Excel en formules."
         ),
         "color": "#1F4E79",
         "bg": "#EBF2FA",
@@ -51,9 +58,8 @@ MODULES = [
         "num": "Module 2",
         "title": "Prévisions",
         "desc": (
-            "Prolonge les séries temporelles sur un horizon configurable via 8 méthodes "
-            "(MM3/6/12, Naïve saisonnière, Croissance saisonnière, Tendance linéaire, ARIMA, ETS). "
-            "Sélection automatique par MAPE."
+            "Prolonge les séries par prévision univariée, compare les méthodes sur le passé "
+            "et recalcule l'ICAE. Transforme aussi une série annuelle en série trimestrielle."
         ),
         "color": "#375623",
         "bg": "#EBF5E8",
@@ -63,8 +69,8 @@ MODULES = [
         "num": "Module 3",
         "title": "Nowcast PIB",
         "desc": (
-            "Estime le PIB trimestriel en temps réel à partir d'indicateurs haute fréquence "
-            "via quatre modèles : Bridge, U-MIDAS, Composantes Principales (PC) et DFM."
+            "Estime le PIB des derniers trimestres à partir d'indicateurs mensuels, avec "
+            "quatre modèles : Bridge, U-MIDAS, composantes principales (PC) et DFM."
         ),
         "color": "#4A235A",
         "bg": "#F5EBF9",
@@ -85,9 +91,8 @@ MODULES = [
         "num": "Module 5",
         "title": "Rapports",
         "desc": (
-            "Génère automatiquement une Note conjoncturelle Word illustrée "
-            "(graphiques ICAE, GA, contributions sectorielles, Nowcast) "
-            "avec détection du scénario conjoncturel."
+            "Prépare la Note ICAE et la Note Nowcast au format Word, avec leurs graphiques. "
+            "Les textes proposés décrivent les chiffres et restent modifiables."
         ),
         "color": "#7B0000",
         "bg": "#FDEAEA",
@@ -150,7 +155,7 @@ for num, color, text in steps:
                 display:flex; align-items:center; justify-content:center;
                 font-size:0.78rem; font-weight:700; flex-shrink:0; margin-top:1px;
             ">{num}</div>
-            <div style="color:#333; font-size:0.9rem; padding-top:3px;">{text}</div>
+            <div style="color:#333; font-size:0.9rem; padding-top:3px;">{re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)}</div>
         </div>
         """,
         unsafe_allow_html=True,

@@ -1,819 +1,358 @@
-"""Module 2 — Prévisions (mensuel / trimestriel / annuel)."""
-import streamlit as st
-import pandas as pd
+"""Module 2 — Prévisions univariées et désagrégation temporelle."""
+from datetime import datetime
+
 import numpy as np
-from pathlib import Path
+import pandas as pd
+import streamlit as st
 
-from config import CONSOLIDES, COUNTRY_CODES, COUNTRY_NAMES, CLOUD_MODE
+from config import du_pays, etiquette_pays
 from core.forecast_engine import (
-    run_all_forecasts, get_methods_for_frequency, SEASON_MAP,
-)
-from core.tempdisagg import disaggregate_annual
-from io_utils.excel_reader import (
-    list_sheets, read_donnees_calcul, read_codification, rename_columns_to_codes,
-)
-from io_utils.excel_writer import write_previsions_excel, write_icae_recalc_output
-from ui.charts import chart_forecast_comparison
-from ui.components import download_button
+    NOMS_METHODES, arima_disponible, get_methods_for_frequency, meilleure_methode,
+    run_all_forecasts)
+from core.icae_engine import priors_effectifs
+from core.periodes import label_trimestre, mois_annee
+from io_utils.export_previsions import ecrire_previsions
+from ui.charts import chart_previsions
+from ui.components import erreur_calcul, telecharger
+from ui.desagregation import page_desagregation
+from ui.etat import charger_donnees, deposer, dossiers, excel_pays, premier_trimestre_prevu
+
+PAS = {"Mensuelle": "MS", "Trimestrielle": "QS", "Annuelle": "YS"}
+UNITE = {"Mensuelle": "mois", "Trimestrielle": "trimestres", "Annuelle": "années"}
+ETIQUETTE = {"Mensuelle": mois_annee, "Trimestrielle": label_trimestre,
+             "Annuelle": lambda d: str(pd.Timestamp(d).year)}
 
 
-# ────────────────────────────────────────────────────────────────────────────
-# Fonctions utilitaires (parsing dates multi-fréquence)
-# ────────────────────────────────────────────────────────────────────────────
-def _parse_quarterly_date(val):
-    """Parse '2024T1', '2024Q1', '2024-Q1' etc. en Timestamp."""
-    s = str(val).strip().upper()
-    for sep in ["T", "Q", "-Q", "-T"]:
-        if sep in s:
-            parts = s.split(sep[-1])
-            if len(parts) == 2:
-                try:
-                    year, q = int(parts[0].replace("-", "")), int(parts[1])
-                    month = (q - 1) * 3 + 1
-                    return pd.Timestamp(year=year, month=month, day=1)
-                except (ValueError, TypeError):
-                    pass
-    return pd.NaT
+def nom_methode(m: str) -> str:
+    return f"{m} — {NOMS_METHODES[m]}"
 
 
-def _future_dates(last_date, horizon, freq):
-    """Génère les dates futures selon la fréquence."""
-    last = pd.Timestamp(last_date)
-    if freq == "Mensuelle":
-        return pd.date_range(last + pd.DateOffset(months=1),
-                             periods=horizon, freq="MS")
-    elif freq == "Trimestrielle":
-        return pd.date_range(last + pd.DateOffset(months=3),
-                             periods=horizon, freq="QS")
-    else:  # Annuelle
-        return pd.date_range(last + pd.DateOffset(years=1),
-                             periods=horizon, freq="YS")
+# ══════════════════════════════════════════════════════════════════════════
+#  Paramètres et calcul
+# ══════════════════════════════════════════════════════════════════════════
+def configurer(runs: dict) -> dict | None:
+    """Choix des données et des paramètres. Retourne la prévision à afficher, s'il y en a."""
+    st.header("1. Fréquence et données")
+    freq = st.radio("Fréquence des séries", list(PAS), horizontal=True, key="m2_freq")
+    base = charger_donnees("m2", freq)
+    if base is None:
+        if not runs:
+            st.info("Choisissez les données à prolonger.")
+            return None
+        st.info("Prévisions calculées pendant cette session. Chargez un fichier pour en lancer "
+                "de nouvelles.")
+        return runs[st.selectbox("Prévision", list(runs), index=len(runs) - 1,
+                                 format_func=lambda i: runs[i]["titre"], key="m2_anciennes")]
+
+    k, donnees, etq = f"{freq}_{base['id']}", base["donnees"], ETIQUETTE[freq]
+    variables = [c for c in donnees.columns if c != "Date"]
+    dates = donnees["Date"].tolist()
+    qui = etiquette_pays(base["pays"]) if base["pays"] else base["nom"]
+    st.success(f"**{qui}** : {len(variables)} variables, de {etq(dates[0])} à {etq(dates[-1])}.")
+    with st.expander("Voir les données"):
+        st.dataframe(donnees.assign(Date=[etq(d) for d in dates]), width="stretch",
+                     hide_index=True)
+    c1, c2 = st.columns(2)
+    debut = c1.selectbox("Début de la période", dates, 0, format_func=etq, key=f"m2_debut_{k}")
+    fin = c2.selectbox("Fin de la période", dates, len(dates) - 1, format_func=etq,
+                       key=f"m2_fin_{k}")
+    if debut >= fin:
+        st.error("Le début de la période doit précéder la fin.")
+        return None
+    donnees = donnees[donnees["Date"].between(debut, fin)].reset_index(drop=True)
+
+    st.header("2. Paramètres de prévision")
+    c1, c2 = st.columns(2)
+    u = UNITE[freq]
+    with c1:
+        horizon = st.slider(f"Horizon de prévision ({u})", 1,
+                            {"Mensuelle": 24, "Trimestrielle": 12, "Annuelle": 5}[freq],
+                            {"Mensuelle": 3, "Trimestrielle": 4, "Annuelle": 2}[freq],
+                            key=f"m2_h_{freq}")
+        fut = pd.date_range(donnees["Date"].iloc[-1], periods=horizon + 1, freq=PAS[freq])[1:]
+        st.caption(f"Prévisions jusqu'à {etq(fut[-1])}.")
+        bt = st.slider(f"Fenêtre de test ({u})", 2,
+                       {"Mensuelle": 36, "Trimestrielle": 16, "Annuelle": 5}[freq],
+                       {"Mensuelle": 12, "Trimestrielle": 8, "Annuelle": 3}[freq],
+                       key=f"m2_bt_{freq}",
+                       help="Chacune des dernières observations est prévue avec les seules données "
+                            "qui la précèdent. L'erreur mesurée sert à choisir la méthode.")
+    with c2:
+        dispo = get_methods_for_frequency(freq)
+        methodes = st.multiselect(
+            "Méthodes de prévision", dispo, [m for m in dispo if m not in ("ARIMA", "ETS")],
+            format_func=nom_methode, key=f"m2_meth_{freq}",
+            help="ARIMA et ETS sont nettement plus longs à calculer.")
+        if not arima_disponible():
+            st.caption("ARIMA n'est pas proposé : le composant « pmdarima » n'est pas installé "
+                       "sur ce poste.")
+        options = ["Toutes les variables", "Choisir les variables"]
+        actives = []
+        if base["codification"] is not None:
+            p = priors_effectifs(base["codification"])
+            actives = [v for v in variables if p.get(v, 0) > 0]
+            options.insert(0, "Variables actives de l'ICAE")
+        choix = st.radio("Variables à prévoir", options, key=f"m2_vars_{k}")
+        voulues = {"Variables actives de l'ICAE": actives}.get(choix, variables)
+        if choix == "Choisir les variables":
+            voulues = st.multiselect("Variables", variables, actives or variables[:5],
+                                     format_func=base["libelles"].get, key=f"m2_sel_{k}")
+
+    st.header("3. Calcul")
+    if not methodes or not voulues:
+        st.warning("Choisissez au moins une méthode et une variable.")
+        return None
+    param = (debut, fin, horizon, bt, tuple(methodes), tuple(voulues))
+    if st.button("🚀 Lancer les prévisions", type="primary", key="m2_calcul"):
+        minimum = {"Mensuelle": 24, "Trimestrielle": 8, "Annuelle": 4}[freq]
+        barre, res, courtes, erreurs = st.progress(0.0), {}, [], []
+        for i, v in enumerate(voulues):
+            barre.progress(i / len(voulues), f"{base['libelles'][v]}…")
+            if donnees[v].notna().sum() < minimum:
+                courtes.append(base["libelles"][v])
+                continue
+            res[v] = run_all_forecasts(donnees[v], horizon, methodes, bt, freq)
+            erreurs += [f"{v}, {m} : {e}" for m, e in res[v]["erreurs"].items()]
+        barre.empty()
+        if not res:
+            st.error(f"Aucune série n'a les {minimum} observations nécessaires.")
+            return None
+        n = st.session_state["m2_n"] = st.session_state.get("m2_n", 0) + 1
+        runs[k] = dict(
+            id=n, titre=f"{qui} — {freq.lower()}", base=base, donnees=donnees, resultats=res,
+            dates_futures=fut, methodes=methodes, freq=freq, libelles=base["libelles"],
+            pays=base["pays"], actives=actives, param=param, courtes=courtes, erreurs=erreurs,
+            critere="MAPE", choix={}, corrections={})
+        st.success(f"✅ {len(res)} variables prolongées jusqu'à {etq(fut[-1])}.")
+    ctx = runs.get(k)
+    if ctx:
+        ctx["base"] = base               # réglages à jour, s'ils ont changé dans le Module 1
+    if ctx and (ctx["param"] != param or not ctx["donnees"].equals(donnees)):
+        st.warning("⚠️ Les prévisions ci-dessous ont été calculées avec d'autres données ou paramètres. "
+                   "Relancez le calcul pour les mettre à jour.")
+    return ctx
 
 
-def _format_dates(dates, freq):
-    """Formate les dates pour l'affichage selon la fréquence."""
-    # Convertir en DatetimeIndex si c'est un Series (Series n'a pas .strftime)
-    if isinstance(dates, pd.Series):
-        dates = pd.DatetimeIndex(dates)
-    if freq == "Mensuelle":
-        return dates.strftime("%Y-%m")
-    elif freq == "Trimestrielle":
-        return [f"{d.year}T{(d.month - 1) // 3 + 1}" for d in dates]
+# ══════════════════════════════════════════════════════════════════════════
+#  Résultats
+# ══════════════════════════════════════════════════════════════════════════
+def _couleur_mape(v):
+    if pd.isna(v):
+        return "background-color:#f0f0f0"
+    fond, texte = next((f, t) for seuil, f, t in (
+        (5, "#d4edda", "#155724"), (10, "#fff3cd", "#6b5000"), (20, "#fde8d0", "#8a4100"),
+        (np.inf, "#f8d7da", "#721c24")) if v < seuil)
+    return f"background-color:{fond};color:{texte}"
+
+
+def onglet_methodes(ctx: dict) -> dict:
+    """Comparaison des méthodes et choix par variable. Retourne {variable: méthode}."""
+    res, methodes, lib = ctx["resultats"], ctx["methodes"], ctx["libelles"]
+    criteres = ["MAPE", "MAE", "RMSE"]
+    crit = st.radio("Critère de comparaison", criteres, criteres.index(ctx["critere"]),
+                    horizontal=True, key=f"m2_crit_{ctx['id']}",
+                    help="MAPE : erreur moyenne en %. MAE et RMSE : erreurs dans l'unité de la "
+                         "variable, à ne comparer que sur une même ligne.")
+    if crit != ctx["critere"]:
+        ctx.update(critere=crit, choix={})
+    recommandee = {v: meilleure_methode(r["backtesting"], crit.lower()) for v, r in res.items()}
+    t = pd.DataFrame({m: {lib[v]: r["backtesting"][m][crit.lower()] for v, r in res.items()}
+                      for m in methodes}).loc[[lib[v] for v in res]]
+    style = t.style.format("{:.2f}" if crit == "MAPE" else "{:,.2f}")
+    if crit == "MAPE":
+        style = style.map(_couleur_mape)
     else:
-        return dates.strftime("%Y")
+        style = style.highlight_min(axis=1, props="font-weight:bold;background-color:#d4edda")
+    st.dataframe(style, width="stretch", column_config={"_index": "Variable"})
+    if crit == "MAPE":
+        st.caption("Vert : moins de 5 %. Jaune : 5 à 10 %. Orange : 10 à 20 %. Rouge : plus de "
+                   "20 %. Gris : une valeur proche de zéro rend le pourcentage sans signification, "
+                   "la recommandation se fait alors sur la MAE.")
+    st.subheader("Méthode retenue par variable")
+    st.caption("La méthode à l'erreur la plus faible est proposée. Vous pouvez la changer.")
+    retenues, cols = {}, st.columns(3)
+    for i, v in enumerate(res):
+        possibles = [m for m in methodes if np.isfinite(res[v]["forecasts"][m]).all()]
+        defaut = ctx["choix"].get(v, recommandee[v])
+        with cols[i % 3]:
+            retenues[v] = st.selectbox(
+                lib[v], possibles, index=possibles.index(defaut) if defaut in possibles else None,
+                format_func=lambda m, v=v: m + (" (recommandée)" if m == recommandee[v] else ""),
+                key=f"m2_m_{ctx['id']}_{crit}_{v}", placeholder="Choisissez une méthode")
+    for v, m in retenues.items():
+        if v in ctx["choix"] and ctx["choix"][v] != m:
+            ctx["corrections"].pop(v, None)      # la correction portait sur l'ancienne méthode
+    ctx["choix"] = retenues
+    return retenues
 
 
-def _get_active_vars(codif_df, available_cols):
-    """Extrait les variables actives depuis la Codification (PRIOR > 0, Statut Actif)."""
-    if codif_df is None:
-        return None
-    if "Code" not in codif_df.columns or "PRIOR" not in codif_df.columns:
-        return None
-    active_names = set()
-    for _, row in codif_df.iterrows():
+def _tableau_prevu(ctx: dict, retenues: dict) -> pd.DataFrame:
+    """Valeurs calculées, à partir de la première période manquante d'une variable."""
+    n = len(ctx["donnees"])
+    recul = max(r["n_manquants"] for r in ctx["resultats"].values())
+    dates = list(ctx["donnees"]["Date"].iloc[n - recul:]) + list(ctx["dates_futures"])
+    t = pd.DataFrame({"Date": dates})
+    for v, r in ctx["resultats"].items():
+        m = retenues[v]
+        prevu = (np.concatenate([r["complement"][m], r["forecasts"][m]]) if m
+                 else np.full(r["n_manquants"] + len(ctx["dates_futures"]), np.nan))
+        obs = ctx["donnees"][v].iloc[n - recul: n - r["n_manquants"]]
+        t[v] = np.concatenate([obs.to_numpy(float), prevu])
+    return t
+
+
+def onglet_edition(ctx: dict, retenues: dict) -> pd.DataFrame:
+    """Corrections manuelles. Retourne les valeurs finales (Date + variables)."""
+    etq, lib = ETIQUETTE[ctx["freq"]], ctx["libelles"]
+    calcul = _tableau_prevu(ctx, retenues)
+    observe = pd.DataFrame({v: np.arange(len(calcul)) < len(calcul) - r["n_manquants"]
+                            - len(ctx["dates_futures"]) for v, r in ctx["resultats"].items()})
+    st.caption("Dernières valeurs observées, pour comparaison")
+    fin = ctx["donnees"].tail(12)
+    st.dataframe(fin.assign(Date=[etq(d) for d in fin["Date"]])[["Date", *ctx["resultats"]]],
+                 width="stretch", hide_index=True)
+    st.markdown("**Prévisions — cliquez sur une cellule pour la corriger**")
+    cle = f"m2_edit_{ctx['id']}_{abs(hash(tuple(retenues.items())))}"
+    if cle not in st.session_state or ctx.get("cle_edition") != cle:
+        t = calcul.copy()
+        for v, corr in ctx["corrections"].items():
+            for i, x in corr.items():
+                t.loc[i, v] = x
+        ctx.update(depart=t.assign(Date=[etq(d) for d in t["Date"]]), cle_edition=cle)
+    editee = st.data_editor(
+        ctx["depart"], width="stretch", hide_index=True, num_rows="fixed", key=cle,
+        disabled=["Date"],
+        column_config={v: st.column_config.NumberColumn(v, help=lib[v], format="%.2f")
+                       for v in ctx["resultats"]})
+    finales, ignorees, ctx["corrections"] = calcul.copy(), [], {}
+    for v in ctx["resultats"]:
+        x = pd.to_numeric(editee[v], errors="coerce")
+        change = ~(np.isclose(x, calcul[v], rtol=1e-9, atol=0) | (x.isna() & calcul[v].isna()))
+        if (change & observe[v]).any():
+            ignorees.append(v)
+        change &= ~observe[v]
+        finales.loc[change, v] = x[change]
+        if change.any():
+            ctx["corrections"][v] = x[change].to_dict()
+    if ignorees:
+        st.warning("Modification ignorée sur des valeurs observées : " + ", ".join(ignorees)
+                   + ". Corrigez-les dans le classeur d'origine.")
+    if ctx["corrections"]:
+        st.info(f"{sum(map(len, ctx['corrections'].values()))} valeur(s) corrigée(s) à la main : "
+                + ", ".join(ctx["corrections"]))
+    return finales
+
+
+def onglet_graphique(ctx: dict, retenues: dict) -> None:
+    v = st.selectbox("Variable", list(ctx["resultats"]), format_func=ctx["libelles"].get,
+                     key=f"m2_graph_{ctx['id']}")
+    r, etq = ctx["resultats"][v], ETIQUETTE[ctx["freq"]]
+    n, manq = len(ctx["donnees"]), r["n_manquants"]
+    montre = {"Mensuelle": 36, "Trimestrielle": 16, "Annuelle": 12}[ctx["freq"]]
+    hist = ctx["donnees"].iloc[max(0, n - manq - montre): n - manq]
+    dates = list(ctx["donnees"]["Date"].iloc[n - manq:]) + list(ctx["dates_futures"])
+    st.plotly_chart(chart_previsions(
+        hist["Date"], hist[v], dates,
+        {m: np.concatenate([r["complement"][m], r["forecasts"][m]]) for m in ctx["methodes"]},
+        retenues[v], ctx["libelles"][v]), width="stretch", key="m2_g")
+    if manq:
+        st.caption(f"Cette variable s'arrête à {etq(hist['Date'].iloc[-1])} : les périodes "
+                   "manquantes sont aussi prévues.")
+    st.dataframe(pd.DataFrame([{"Méthode": nom_methode(m), **{
+        c: r["backtesting"][m][c.lower()] for c in ("MAPE", "MAE", "RMSE")}}
+        for m in ctx["methodes"]]), width="stretch", hide_index=True)
+
+
+def valider(ctx: dict, finales: pd.DataFrame) -> None:
+    """Prolonge les séries du pays et recalcule son ICAE."""
+    base, donnees = ctx["base"], ctx["donnees"]
+    etendu = pd.concat([donnees, pd.DataFrame({"Date": ctx["dates_futures"]})],
+                       ignore_index=True)
+    prevues = pd.DataFrame(False, index=etendu.index, columns=etendu.columns)
+    debut = len(etendu) - len(finales)
+    for v, r in ctx["resultats"].items():
+        lignes = np.arange(len(donnees) - r["n_manquants"], len(etendu))
+        etendu.loc[lignes, v] = finales[v].to_numpy()[lignes - debut]
+        prevues.loc[lignes, v] = etendu.loc[lignes, v].notna()
+    deposer(ctx["pays"], source=base["source"], nom=base["nom"],
+            feuille_donnees=base["feuille_donnees"], donnees=etendu,
+            codification=base["codification"], base_year=base["base_year"],
+            sigma_mode=base["sigma_mode"], rolling_window=base["rolling_window"], prevues=prevues)
+
+
+def afficher(ctx: dict) -> None:
+    st.header(f"4. Résultats — {ctx['titre']}")
+    if ctx["courtes"]:
+        st.warning("Séries trop courtes, non prévues : " + ", ".join(ctx["courtes"]))
+    if ctx["erreurs"]:
+        with st.expander(f"⚠️ {len(ctx['erreurs'])} calcul(s) en échec"):
+            st.write("\n".join(f"- {e}" for e in ctx["erreurs"]))
+    t1, t2, t3 = st.tabs(["Comparaison et choix des méthodes", "Graphiques", "Correction manuelle"])
+    with t1:
+        retenues = onglet_methodes(ctx)
+    with t2:
+        onglet_graphique(ctx, retenues)
+    with t3:
+        finales = onglet_edition(ctx, retenues)
+    sans = [v for v, m in retenues.items() if m is None]
+    if sans:
+        st.warning("Aucune méthode retenue pour : " + ", ".join(sans))
+
+    st.header("5. Export des prévisions")
+    version = (ctx["id"], tuple(retenues.items()), repr(ctx["corrections"]))
+    telecharger("📥 Télécharger les prévisions",
+                f"Previsions_{ctx['pays'] or 'series'}_{ctx['freq']}_{datetime.now():%Y-%m-%d}.xlsx",
+                lambda: ecrire_previsions(ctx, retenues, finales), "m2_prev", version,
+                type_="secondary")
+
+    st.header("6. ICAE avec les séries prolongées")
+    if ctx["base"]["codification"] is None or ctx["pays"] is None:
+        st.info("Le recalcul de l'ICAE demande un classeur ICAE mensuel (feuilles Codification et "
+                "Donnees_calcul).")
+        return
+    oubliees = [ctx["libelles"][v] for v in ctx["actives"] if v not in ctx["resultats"]]
+    if oubliees:
+        st.warning("Variables actives de l'ICAE non prolongées ; les mois prévus seraient calculés "
+                   "sans elles : " + ", ".join(oubliees))
+    if st.button("✅ Valider et recalculer l'ICAE", type="primary", key="m2_valider"):
         try:
-            if float(row.get("PRIOR", 0)) > 0:
-                statut = str(row.get("Statut", "Actif")).lower()
-                if not statut.startswith("inact"):
-                    active_names.add(str(row["Code"]))
-                    if "Label" in codif_df.columns and pd.notna(row.get("Label")):
-                        active_names.add(str(row["Label"]))
-        except (ValueError, TypeError):
-            pass
-    filtered = [c for c in available_cols if c in active_names]
-    return filtered if filtered else None
+            with st.spinner("Recalcul de l'ICAE…"):
+                valider(ctx, finales)
+            ctx["valide"] = version
+        except Exception as e:
+            erreur_calcul(e, "Recalcul impossible")
+            return
+    d = dossiers().get(ctx["pays"])
+    if d is None or d["prevues"] is None or "valide" not in ctx:
+        return
+    if ctx["valide"] != version:
+        st.warning("⚠️ Les prévisions ont changé depuis la dernière validation. Validez de nouveau.")
+    tp = premier_trimestre_prevu(d)
+    st.success(f"✅ ICAE {du_pays(ctx['pays'])} recalculé. Les Modules 1, 3, 4 et 5 utilisent "
+               "maintenant les séries prolongées.")
+    q = d["calcul"]["quarterly"].tail(6)
+    st.dataframe(pd.DataFrame({
+        "Trimestre": q["trimestre"], "ICAE": q["icae_trim"], "GA (%)": q["GA_Trim"],
+        "GT (%)": q["GT_Trim"], "Mois": q["n"],
+        "Nature": ["avec prévisions" if tp and t >= tp else "observé" for t in q["trimestre"]]}),
+        width="stretch", hide_index=True)
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        telecharger("📥 Télécharger l'ICAE recalculé",
+                    f"ICAE_{ctx['pays']}_Series_Prolongees.xlsx", lambda: excel_pays(d),
+                    f"m2_icae_{ctx['pays']}", d["version"])
+    if c2.button("🔮 Aller au Nowcast", key="m2_vers_m3"):
+        st.switch_page("pages/3_nowcast.py")
+    if c3.button("📋 Aller aux rapports", key="m2_vers_m5"):
+        st.switch_page("pages/5_rapports.py")
 
 
 st.title("📈 Module 2 — Prévisions")
-
-# ── Mode ──────────────────────────────────────────────────────────────────
-mode = st.radio("Mode", ["Prévision classique", "Désagrégation temporelle"],
-                horizontal=True, key="prev_mode")
-
-# ══════════════════════════════════════════════════════════════════════════
-#  MODE DÉSAGRÉGATION TEMPORELLE
-# ══════════════════════════════════════════════════════════════════════════
+mode = st.radio("Mode", ["Prévision univariée", "Désagrégation temporelle"], horizontal=True,
+                key="m2_mode")
 if mode == "Désagrégation temporelle":
-    st.header("Désagrégation annuel → infra-annuel")
-    st.info("Entrez une série annuelle et la méthode reproduira sa structure "
-            "à la fréquence choisie (Chow-Lin ou Denton-Cholette).")
-
-    target_freq = st.radio("Fréquence cible", ["Trimestrielle", "Mensuelle"],
-                           horizontal=True, key="disagg_freq")
-
-    st.subheader("1. Série annuelle")
-    annual_file = st.file_uploader("Fichier Excel avec données annuelles",
-                                   type=["xlsx"], key="disagg_annual_file")
-    if annual_file is None:
-        st.stop()
-
-    annual_sheets = list_sheets(annual_file)
-    annual_file.seek(0)
-    annual_sheet = st.selectbox("Feuille", annual_sheets, key="disagg_annual_sheet")
-    annual_file.seek(0)
-    df_annual = pd.read_excel(annual_file, sheet_name=annual_sheet, engine="openpyxl")
-
-    # Première colonne = année
-    year_col = df_annual.columns[0]
-    df_annual = df_annual.rename(columns={year_col: "Année"})
-    df_annual["Année"] = df_annual["Année"].astype(str).str[:4].astype(int)
-    df_annual = df_annual.set_index("Année")
-    annual_vars = [c for c in df_annual.columns if df_annual[c].dtype in ("float64", "int64", "float32")]
-    st.dataframe(df_annual[annual_vars].head(10), use_container_width=True)
-    st.caption(f"{len(df_annual)} années × {len(annual_vars)} variables")
-
-    # Indicateur HF optionnel
-    st.subheader("2. Indicateur haute fréquence (optionnel)")
-    st.caption("Si fourni, la méthode Chow-Lin sera utilisée. Sinon, Denton-Cholette.")
-    hf_file = st.file_uploader("Fichier Excel HF (optionnel)", type=["xlsx"],
-                                key="disagg_hf_file")
-    hf_df = None
-    if hf_file is not None:
-        hf_sheets = list_sheets(hf_file)
-        hf_file.seek(0)
-        hf_sheet = st.selectbox("Feuille HF", hf_sheets, key="disagg_hf_sheet")
-        hf_file.seek(0)
-        hf_df = pd.read_excel(hf_file, sheet_name=hf_sheet, engine="openpyxl")
-        # Supprimer la colonne date pour ne garder que les indicateurs
-        hf_df = hf_df.select_dtypes(include="number")
-        st.dataframe(hf_df.head(5), use_container_width=True)
-
-    # Variables à désagréger
-    selected_annual_vars = st.multiselect("Variables à désagréger", annual_vars,
-                                          default=annual_vars[:5], key="disagg_vars")
-
-    # Message d'alignement série annuelle / indicateur HF
-    if hf_df is not None and selected_annual_vars:
-        _s_disagg = 4 if target_freq == "Trimestrielle" else 12
-        _n_annual = int(df_annual[selected_annual_vars].dropna(how="all").shape[0])
-        _n_hf_needed = _n_annual * _s_disagg
-        _n_hf_avail = len(hf_df)
-        _y_min = df_annual.index.min()
-        _y_max = df_annual.index.max()
-        _align_msg = (
-            f"**Alignement série annuelle / indicateur HF**  \n"
-            f"- Série annuelle : **{_y_min} – {_y_max}** ({_n_annual} années)"
-            f" → {_n_hf_needed} sous-périodes nécessaires ({target_freq.lower()})  \n"
-            f"- Indicateur HF : **{_n_hf_avail} lignes** disponibles"
-        )
-        if _n_hf_avail < _n_hf_needed:
-            st.warning(
-                _align_msg + f"  \n\n"
-                f"⚠️ L'indicateur HF est insuffisant ({_n_hf_avail} < {_n_hf_needed}). "
-                f"La méthode **Denton-Cholette** (sans indicateur) sera utilisée à la place."
-            )
-        else:
-            st.info(_align_msg + " — suffisant pour Chow-Lin.")
-
-    if st.button("🚀 Lancer la désagrégation", type="primary", key="run_disagg"):
-        results_disagg = {}
-        progress = st.progress(0)
-        for i, var in enumerate(selected_annual_vars):
-            series_a = df_annual[var].dropna()
-            if len(series_a) < 3:
-                continue
-            result = disaggregate_annual(series_a, target_freq, hf_df)
-            results_disagg[var] = result
-            progress.progress((i + 1) / len(selected_annual_vars))
-        st.session_state["disagg_results"] = results_disagg
-        st.session_state["disagg_freq"] = target_freq
-        method_used = "Chow-Lin" if hf_df is not None else "Denton-Cholette"
-        st.success(f"✅ {len(results_disagg)} variables désagrégées ({method_used})")
-
-    if "disagg_results" not in st.session_state:
-        st.stop()
-
-    results_disagg = st.session_state["disagg_results"]
-    target_freq_r = st.session_state.get("disagg_freq", target_freq)
-
-    st.header("3. Résultats")
-
-    tab_table, tab_chart = st.tabs(["📊 Tableau", "📈 Graphique"])
-
-    with tab_table:
-        # Combiner toutes les séries désagrégées en un DataFrame
-        if results_disagg:
-            combined = pd.DataFrame(results_disagg)
-            combined.index = combined.index.astype(str)
-            st.dataframe(combined, use_container_width=True)
-
-    with tab_chart:
-        var_show = st.selectbox("Variable", list(results_disagg.keys()),
-                                key="disagg_var_show")
-        if var_show and var_show in results_disagg:
-            import plotly.graph_objects as go
-            series_hf = results_disagg[var_show]
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(
-                x=[str(p) for p in series_hf.index],
-                y=series_hf.values,
-                mode="lines+markers", name=f"{var_show} ({target_freq_r})",
-            ))
-            # Superposer les valeurs annuelles
-            if var_show in df_annual.columns:
-                s_freq = 4 if target_freq_r == "Trimestrielle" else 12
-                annual_x = [str(series_hf.index[i * s_freq]) for i in range(len(df_annual[var_show].dropna()))
-                            if i * s_freq < len(series_hf)]
-                annual_y = df_annual[var_show].dropna().values[:len(annual_x)]
-                fig.add_trace(go.Bar(
-                    x=annual_x, y=annual_y,
-                    name=f"{var_show} (Annuel)", opacity=0.3,
-                ))
-            fig.update_layout(title=f"Désagrégation — {var_show}",
-                              xaxis_title="Période", yaxis_title="Valeur")
-            st.plotly_chart(fig, use_container_width=True)
-
-    # Export
-    st.header("4. Export")
-    if st.button("📥 Exporter la désagrégation", key="export_disagg"):
-        import io
-        combined = pd.DataFrame(results_disagg)
-        combined.index = combined.index.astype(str)
-        combined.index.name = "Période"
-        buf = io.BytesIO()
-        with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
-            combined.to_excel(writer, sheet_name="Désagrégation")
-        download_button(
-            buf.getvalue(),
-            f"Desagregation_{target_freq_r[:4]}.xlsx",
-            "📥 Télécharger",
-        )
-
-    st.stop()
-
-# ══════════════════════════════════════════════════════════════════════════
-#  MODE PRÉVISION CLASSIQUE (code existant)
-# ══════════════════════════════════════════════════════════════════════════
-
-# ── Fréquence ────────────────────────────────────────────────────────────
-st.header("1. Fréquence et données")
-
-freq = st.radio("Fréquence des séries", ["Mensuelle", "Trimestrielle", "Annuelle"],
-                horizontal=True, key="prev_freq")
-
-# ── Source de données ─────────────────────────────────────────────────────
-has_session_data = (freq == "Mensuelle"
-                    and "donnees_calcul" in st.session_state
-                    and st.session_state["donnees_calcul"])
-
-source_opts = ["Upload d'un fichier"]
-if has_session_data:
-    source_opts.insert(0, "Données du Module 1")
-if not CLOUD_MODE:
-    source_opts.append("Fichier du dossier Livrables")
-
-source = st.radio("Source", source_opts, horizontal=True, key="prev_source")
-
-donnees = None
-codif_df = None
-country = "XXX"
-
-if source == "Données du Module 1" and has_session_data:
-    available_countries = list(st.session_state["donnees_calcul"].keys())
-    country = st.selectbox("Pays", available_countries, key="prev_country")
-    donnees = st.session_state["donnees_calcul"][country]
-    _codif_store = st.session_state.get("codification", {})
-    if country in _codif_store:
-        codif_df = _codif_store[country]
-    st.session_state["prev_source_path"] = st.session_state.get("icae_filepath")
-elif source == "Upload d'un fichier":
-    uploaded = st.file_uploader("Fichier Excel (.xlsx)", type=["xlsx"],
-                                key="prev_upload")
-    if uploaded is None:
-        st.stop()
-    sheets = list_sheets(uploaded)
-    uploaded.seek(0)
-
-    # Détection heuristique de la feuille par défaut
-    default_idx = 0
-    freq_keywords = {
-        "Mensuelle": ["donnees_calcul", "mensuel", "monthly", "data"],
-        "Trimestrielle": ["trim", "quarter", "pib_trim", "trimestr"],
-        "Annuelle": ["annuel", "annual", "yearly", "pib_annuel"],
-    }
-    for i, sn in enumerate(sheets):
-        sn_lower = sn.lower()
-        for kw in freq_keywords.get(freq, []):
-            if kw in sn_lower:
-                default_idx = i
-                break
-
-    sheet = st.selectbox("Feuille", sheets, index=default_idx, key="prev_sheet")
-    uploaded.seek(0)
-
-    # Lire les données de manière générique
-    df = pd.read_excel(uploaded, sheet_name=sheet, engine="openpyxl")
-    date_col = df.columns[0]
-    df = df.rename(columns={date_col: "Date"})
-
-    # Parser les dates selon la fréquence
-    if freq == "Trimestrielle":
-        df["Date"] = df["Date"].apply(_parse_quarterly_date)
-    elif freq == "Annuelle":
-        df["Date"] = pd.to_datetime(df["Date"].astype(str).str[:4], format="%Y",
-                                    errors="coerce")
-    else:
-        df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
-
-    donnees = df
-
-    # Lire la Codification si disponible dans le même classeur
-    uploaded.seek(0)
-    _up_sheets = list_sheets(uploaded)
-    uploaded.seek(0)
-    if "Codification" in _up_sheets:
-        try:
-            codif_df = read_codification(uploaded)
-            uploaded.seek(0)
-        except Exception:
-            pass
-
-    for c in COUNTRY_CODES:
-        if c in uploaded.name.upper():
-            country = c
-            break
-
-    st.session_state["prev_source_path"] = uploaded
-
-    # Stocker la codification en session et renommer les colonnes si possible
-    if codif_df is not None and country != "XXX":
-        st.session_state.setdefault("codification", {})[country] = codif_df
-        # Renommer les colonnes vers les codes si la codification est disponible
-        try:
-            donnees = rename_columns_to_codes(donnees, codif_df)
-        except Exception:
-            pass
-elif source == "Fichier du dossier Livrables":
-    # Fichier du dossier Livrables
-    available = []
-    if CONSOLIDES.exists():
-        available = sorted([
-            f.name for f in CONSOLIDES.glob("ICAE_*_Consolide.xlsx")
-            if "CEMAC" not in f.name
-        ])
-    if available:
-        selected = st.selectbox("Fichier", available, key="prev_file_select")
-        filepath = CONSOLIDES / selected
-        sheets = list_sheets(filepath)
-        sheet = st.selectbox("Feuille", sheets,
-                             index=sheets.index("Donnees_calcul")
-                             if "Donnees_calcul" in sheets else 0,
-                             key="prev_sheet_loc")
-        donnees = read_donnees_calcul(filepath, sheet=sheet)
-        if "Codification" in sheets:
-            try:
-                codif_df = read_codification(filepath)
-            except Exception:
-                pass
-        for c in COUNTRY_CODES:
-            if c in selected.upper():
-                country = c
-                break
-        st.session_state["prev_source_path"] = filepath
-        # Stocker la codification et renommer les colonnes
-        if codif_df is not None and country != "XXX":
-            st.session_state.setdefault("codification", {})[country] = codif_df
-            try:
-                donnees = rename_columns_to_codes(donnees, codif_df)
-            except Exception:
-                pass
-    else:
-        st.warning("Aucun fichier trouvé dans le dossier Livrables.")
-
-if donnees is None:
-    st.stop()
-
-# ── Aperçu et période ────────────────────────────────────────────────────
-data_cols = [c for c in donnees.columns if c != "Date"]
-st.dataframe(donnees.head(10), use_container_width=True)
-st.caption(f"{len(donnees)} observations × {len(data_cols)} variables")
-
-# Sélection de la période
-dates_series = pd.to_datetime(donnees["Date"], errors="coerce")
-var_ranges = {}
-for col in data_cols:
-    valid_idx = donnees[col].notna() & dates_series.notna()
-    valid_dates = dates_series[valid_idx]
-    if len(valid_dates) > 0:
-        var_ranges[col] = (valid_dates.min(), valid_dates.max())
-
-if var_ranges:
-    common_start = max(r[0] for r in var_ranges.values())
-    common_end = min(r[1] for r in var_ranges.values())
-    total_start = min(r[0] for r in var_ranges.values())
-    total_end = max(r[1] for r in var_ranges.values())
-
-    if common_start > common_end:
-        st.warning("⚠️ Aucune période commune — période totale utilisée.")
-        common_start, common_end = total_start, total_end
-
-    with st.expander("📅 Période des données", expanded=True):
-        st.caption(
-            f"Période commune : **{common_start.strftime('%Y-%m')}** — "
-            f"**{common_end.strftime('%Y-%m')}** | "
-            f"Totale : {total_start.strftime('%Y-%m')} — {total_end.strftime('%Y-%m')}"
-        )
-        pc1, pc2 = st.columns(2)
-        with pc1:
-            start_date = st.date_input(
-                "Début", value=common_start.date(),
-                min_value=total_start.date(), max_value=total_end.date(),
-                key="prev_start_date",
-            )
-        with pc2:
-            end_date = st.date_input(
-                "Fin", value=common_end.date(),
-                min_value=total_start.date(), max_value=total_end.date(),
-                key="prev_end_date",
-            )
-        mask = (dates_series >= pd.Timestamp(start_date)) & (
-            dates_series <= pd.Timestamp(end_date)
-        )
-        donnees = donnees[mask].reset_index(drop=True)
-        data_cols = [c for c in donnees.columns if c != "Date"]
-        st.caption(f"✅ {len(donnees)} observations retenues")
-
-if donnees.empty:
-    st.warning("Aucune observation dans la période sélectionnée.")
-    st.stop()
-
-# ── Variables actives ────────────────────────────────────────────────────
-active_vars = _get_active_vars(codif_df, data_cols)
-has_codif = active_vars is not None
-
-# ── Paramètres ────────────────────────────────────────────────────────────
-st.header("2. Paramètres de prévision")
-
-available_methods = get_methods_for_frequency(freq)
-
-freq_labels = {"Mensuelle": "mois", "Trimestrielle": "trimestres", "Annuelle": "années"}
-freq_unit = freq_labels[freq]
-
-col1, col2 = st.columns(2)
-with col1:
-    h_max = {"Mensuelle": 24, "Trimestrielle": 12, "Annuelle": 5}[freq]
-    h_default = {"Mensuelle": 3, "Trimestrielle": 4, "Annuelle": 2}[freq]
-    horizon = st.slider(f"Horizon de prévision ({freq_unit})", 1, h_max, h_default,
-                         key="prev_horizon")
-    bt_max = {"Mensuelle": 36, "Trimestrielle": 16, "Annuelle": 5}[freq]
-    bt_default = {"Mensuelle": 12, "Trimestrielle": 8, "Annuelle": 3}[freq]
-    bt_window = st.slider(f"Fenêtre de backtesting ({freq_unit})", 2, bt_max, bt_default,
-                           key="prev_bt_window")
-with col2:
-    default_methods = [m for m in available_methods if m not in ("ARIMA", "ETS")]
-    methods = st.multiselect(
-        "Méthodes de prévision", available_methods,
-        default=default_methods,
-        key="prev_methods",
-    )
-    var_options = (
-        ["Variables actives (Codification)", "Toutes", "Sélection manuelle"]
-        if has_codif
-        else ["Toutes", "Sélection manuelle"]
-    )
-    var_mode = st.radio("Variables à prévoir", var_options, key="prev_var_mode")
-
-if var_mode == "Variables actives (Codification)":
-    selected_vars = active_vars
-    st.info(f"🎯 {len(selected_vars)} variables actives depuis la Codification")
-elif var_mode == "Sélection manuelle":
-    default_sel = active_vars[:10] if has_codif else data_cols[:5]
-    selected_vars = st.multiselect("Variables", data_cols, default=default_sel,
-                                   key="prev_vars")
+    page_desagregation()
 else:
-    selected_vars = data_cols
-
-if not methods:
-    st.warning("Sélectionnez au moins une méthode.")
-    st.stop()
-
-# ── Calcul des prévisions ────────────────────────────────────────────────
-st.header("3. Calcul")
-
-min_obs = {"Mensuelle": 24, "Trimestrielle": 8, "Annuelle": 4}[freq]
-
-if st.button("🚀 Lancer les prévisions", type="primary", key="run_prev"):
-    progress = st.progress(0)
-    all_results = {}
-
-    for i, var in enumerate(selected_vars):
-        series = donnees[var].dropna()
-        if len(series) < min_obs:
-            continue
-        result = run_all_forecasts(series, horizon, methods, bt_window, freq=freq)
-        all_results[var] = result
-        progress.progress((i + 1) / len(selected_vars))
-
-    st.session_state["prev_results"] = all_results
-    st.session_state["prev_country_out"] = country
-    st.session_state["prev_horizon_out"] = horizon
-    st.session_state["prev_methods_out"] = methods
-    st.session_state["prev_freq_out"] = freq
-    st.session_state["prev_donnees_out"] = donnees
-    st.success(f"✅ Prévisions calculées pour {len(all_results)} variables")
-
-# ── Résultats interactifs ────────────────────────────────────────────────
-if "prev_results" not in st.session_state:
-    st.stop()
-
-all_results = st.session_state["prev_results"]
-horizon = st.session_state.get("prev_horizon_out", 3)
-methods = st.session_state.get("prev_methods_out", available_methods[:6])
-prev_freq = st.session_state.get("prev_freq_out", freq)
-donnees = st.session_state.get("prev_donnees_out", donnees)
-
-st.header("4. Résultats et sélection de méthode")
-
-# ── Tableau comparatif MAPE ──────────────────────────────────────────────
-tab_compare, tab_graph, tab_edit = st.tabs([
-    "📊 Tableau comparatif", "📈 Graphiques par variable", "✏️ Édition manuelle",
-])
-
-with tab_compare:
-    # Onglet de sélection MAPE / MAE / RMSE
-    metric_choice = st.radio(
-        "Critère de comparaison", ["MAPE", "MAE", "RMSE"],
-        horizontal=True, key="prev_metric_choice",
-    )
-    metric_key = metric_choice.lower()
-
-    st.subheader(f"{metric_choice} par méthode et variable")
-
-    compare_rows = []
-    for var, res in all_results.items():
-        row = {"Variable": var}
-        for m in methods:
-            if m in res["backtesting"]:
-                val = res["backtesting"][m].get(metric_key, np.nan)
-                row[m] = round(val, 2) if not np.isnan(val) else None
-        row["Recommandée"] = res["best_method"]
-        compare_rows.append(row)
-
-    compare_df = pd.DataFrame(compare_rows)
-
-    def _color_mape(val):
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            return "background-color: #f0f0f0"
-        if val < 5:
-            return "background-color: #d4edda; color: #155724"
-        elif val < 10:
-            return "background-color: #fff3cd; color: #856404"
-        elif val < 20:
-            return "background-color: #fde8d0; color: #c46210"
-        else:
-            return "background-color: #f8d7da; color: #721c24"
-
-    method_cols = [c for c in compare_df.columns if c not in ("Variable", "Recommandée")]
-    styled = compare_df.style.map(_color_mape, subset=method_cols)
-    st.dataframe(styled, use_container_width=True, hide_index=True)
-
-    # Modifier la méthode recommandée
-    st.subheader("Modifier la méthode recommandée")
-    selected_methods = {}
-
-    cols_per_row = 4
-    var_list = list(all_results.keys())
-    for i in range(0, len(var_list), cols_per_row):
-        cols = st.columns(min(cols_per_row, len(var_list) - i))
-        for j, col in enumerate(cols):
-            if i + j < len(var_list):
-                var = var_list[i + j]
-                res = all_results[var]
-                with col:
-                    selected_methods[var] = st.selectbox(
-                        var, methods,
-                        index=methods.index(res["best_method"]) if res["best_method"] in methods else 0,
-                        key=f"method_{var}",
-                    )
-
-    st.session_state["selected_methods"] = {country: selected_methods}
-
-with tab_graph:
-    st.subheader("Prévisions par variable")
-
-    var_to_show = st.selectbox(
-        "Variable à visualiser", list(all_results.keys()),
-        key="prev_var_show",
-    )
-
-    if var_to_show in all_results:
-        res = all_results[var_to_show]
-        series = donnees[var_to_show].dropna()
-        show_n = min({"Mensuelle": 36, "Trimestrielle": 16, "Annuelle": 10}[prev_freq],
-                     len(series))
-        dates_hist = pd.to_datetime(donnees["Date"]).iloc[-show_n:]
-        series_show = series.iloc[-show_n:]
-
-        # Dates futures selon la fréquence
-        last_date = pd.to_datetime(donnees["Date"]).max()
-        dates_fcst = _future_dates(last_date, horizon, prev_freq)
-
-        sel_method = selected_methods.get(var_to_show, res["best_method"])
-
-        fig = chart_forecast_comparison(
-            series_show.values, res["forecasts"], sel_method,
-            dates_hist.values, dates_fcst, var_to_show,
-        )
-        st.plotly_chart(fig, use_container_width=True)
-
-        metrics_df = pd.DataFrame([
-            {"M\u00e9thode": m, "MAPE": round(res["backtesting"][m].get("mape", np.nan), 2),
-             "MAE": round(res["backtesting"][m].get("mae", np.nan), 2),
-             "RMSE": round(res["backtesting"][m].get("rmse", np.nan), 2)}
-            for m in methods if m in res["backtesting"]
-        ])
-        st.dataframe(metrics_df, use_container_width=True, hide_index=True)
-
-with tab_edit:
-    st.subheader("Édition manuelle des prévisions")
-
-    last_date = pd.to_datetime(donnees["Date"]).max()
-    dates_fcst = _future_dates(last_date, horizon, prev_freq)
-
-    # ── Contexte historique : 15 dernières périodes (lecture seule) ───────
-    n_hist_ctx = min(15, len(donnees))
-    _hist_vars = [v for v in all_results.keys() if v in donnees.columns]
-    if _hist_vars:
-        _hist_display = donnees.tail(n_hist_ctx)[["Date"] + _hist_vars].copy()
-        _hist_display["Date"] = _format_dates(
-            pd.to_datetime(_hist_display["Date"]), prev_freq
-        )
-        _hist_display = _hist_display.reset_index(drop=True)
-        st.caption("📋 **Contexte historique** — 15 dernières périodes (lecture seule)")
-        st.dataframe(_hist_display, use_container_width=True, hide_index=True)
-    st.caption("✏️ **Prévisions à éditer** — modifiez les valeurs ci-dessous")
-
-    # Construire le tableau éditable
-    edit_data = {"Date": _format_dates(dates_fcst, prev_freq)}
-    for var in all_results:
-        sel = selected_methods.get(var, all_results[var]["best_method"])
-        fc = all_results[var]["forecasts"].get(sel, np.full(horizon, np.nan))
-        edit_data[var] = fc[:horizon] if len(fc) >= horizon else np.concatenate(
-            [fc, np.full(horizon - len(fc), np.nan)])
-
-    edit_df = pd.DataFrame(edit_data)
-
-    edited = st.data_editor(
-        edit_df, use_container_width=True,
-        key="prev_edit",
-        num_rows="fixed",
-    )
-
-    st.session_state["forecasts_edited"] = {country: edited}
-
-# ── Réinjection ──────────────────────────────────────────────────────────
-st.header("5. Réinjection des prévisions")
-
-col1, col2, col3, col4 = st.columns(4)
-with col1:
-    if st.button("✅ Valider et recalculer l'ICAE", key="validate_prev",
-                 type="primary"):
-        edited = st.session_state.get("forecasts_edited", {}).get(country)
-        if edited is not None:
-            last_date = pd.to_datetime(donnees["Date"]).max()
-            dates_fcst = _future_dates(last_date, horizon, prev_freq)
-            new_rows = pd.DataFrame({"Date": dates_fcst})
-            for col_name in edited.columns:
-                if col_name != "Date" and col_name in donnees.columns:
-                    new_rows[col_name] = edited[col_name].values
-
-            extended = pd.concat([donnees, new_rows], ignore_index=True)
-            if "donnees_calcul" not in st.session_state:
-                st.session_state["donnees_calcul"] = {}
-            st.session_state["donnees_calcul"][country] = extended
-            st.session_state["forecasts"] = {country: edited}
-
-            # Auto-recalcul de l'ICAE en arrière-plan si fréquence mensuelle
-            if prev_freq == "Mensuelle" and country != "XXX":
-                try:
-                    from core.icae_engine import run_icae_pipeline
-                    from core.quarterly import (
-                        quarterly_mean, calc_ga_trim, calc_gt_trim,
-                        contributions_sectorielles_trim, normalize_contrib_to_ga,
-                    )
-
-                    _codif = st.session_state.get("codification", {}).get(country)
-                    _base_year = st.session_state.get("icae_base_year_dict", {}).get(country, 2023)
-
-                    dates_c = pd.to_datetime(extended["Date"])
-                    base_mask = dates_c.dt.year == _base_year
-                    base_indices = extended.index[base_mask]
-                    if len(base_indices) > 0:
-                        base_rows = range(base_indices[0], base_indices[-1] + 1)
-                    else:
-                        base_rows = range(108, 120)
-
-                    data_cols_ext = [c for c in extended.columns if c != "Date"]
-                    priors = pd.Series(1.0, index=data_cols_ext)
-                    if _codif is not None and "Code" in _codif.columns and "PRIOR" in _codif.columns:
-                        priors = pd.Series(
-                            _codif["PRIOR"].values, index=_codif["Code"].values, dtype=float
-                        ).fillna(0)
-
-                    results_icae = run_icae_pipeline(
-                        donnees=extended, priors=priors,
-                        base_year=_base_year, base_rows=base_rows,
-                    )
-                    q = quarterly_mean(results_icae["icae"], results_icae["dates"])
-                    q["GA_Trim"] = calc_ga_trim(q["icae_trim"])
-                    q["GT_Trim"] = calc_gt_trim(q["icae_trim"])
-
-                    contrib_trim = None
-                    if "m" in results_icae["weights"]:
-                        codif_for_contrib = _codif
-                        # Si pas de codification, tenter de créer un pseudo-codif
-                        if codif_for_contrib is None:
-                            codif_for_contrib = pd.DataFrame({
-                                "Code": results_icae["active_cols"],
-                                "Secteur": "Autre",
-                            })
-                        contrib_trim = contributions_sectorielles_trim(
-                            results_icae["weights"]["m"], codif_for_contrib,
-                            results_icae["dates"],
-                        )
-                        if contrib_trim is not None:
-                            contrib_trim = normalize_contrib_to_ga(
-                                contrib_trim, q["GA_Trim"],
-                            )
-
-                    # Stocker tout en session state pour partage inter-modules
-                    st.session_state["icae_results"] = results_icae
-                    st.session_state["icae_country"] = country
-                    st.session_state.setdefault("icae_monthly", {})[country] = results_icae["icae"]
-                    st.session_state.setdefault("icae_quarterly", {})[country] = q
-                    st.session_state.setdefault("icae_base_year_dict", {})[country] = _base_year
-                    if contrib_trim is not None:
-                        st.session_state.setdefault("icae_contrib_trim", {})[country] = contrib_trim
-
-                    # Stocker le classeur complet recalculé pour partage
-                    _recalc_wb = write_icae_recalc_output(
-                        source_path=st.session_state.get("prev_source_path"),
-                        donnees=extended,
-                        results=results_icae,
-                        quarterly=q,
-                        contrib_trim=contrib_trim,
-                        codification=_codif,
-                        country_code=country,
-                    )
-                    st.session_state["_recalc_workbook"] = {country: _recalc_wb}
-
-                    st.success("✅ Prévisions validées et ICAE recalculé automatiquement !")
-                except Exception as e:
-                    st.warning(f"Prévisions validées mais recalcul ICAE échoué : {e}")
-                    import traceback
-                    st.code(traceback.format_exc())
-            else:
-                st.success("✅ Prévisions validées")
-
-with col2:
-    # Bouton téléchargement du classeur ICAE recalculé
-    _recalc_wb = st.session_state.get("_recalc_workbook", {}).get(country)
-    if _recalc_wb is not None:
-        download_button(
-            _recalc_wb,
-            f"ICAE_{country}_Recalcule_Series_Prolongees.xlsx",
-            "📥 Télécharger l'ICAE recalculé",
-        )
-    else:
-        st.button("📥 Télécharger l'ICAE recalculé", disabled=True,
-                  key="download_recalc_disabled")
-
-with col3:
-    if st.button("📋 Aller au module Rapports", key="goto_rapports"):
-        st.switch_page("pages/5_rapports.py")
-
-with col4:
-    if st.button("→ Nowcast avec séries prolongées", key="goto_nowcast"):
-        st.session_state["_nowcast_use_extended"] = True
-        st.switch_page("pages/3_nowcast.py")
-
-# ── Export ────────────────────────────────────────────────────────────────
-st.header("6. Export Excel")
-
-if st.button("📥 Générer le fichier de prévisions", key="export_prev"):
-    edited = st.session_state.get("forecasts_edited", {}).get(country)
-
-    previsions = {}
-    backtesting_data = {}
-    recommandations = {}
-
-    for var, res in all_results.items():
-        previsions[var] = res["forecasts"]
-        backtesting_data[var] = res["backtesting"]
-        sel = selected_methods.get(var, res["best_method"])
-        recommandations[var] = {
-            "method": sel,
-            "mape": res["backtesting"].get(sel, {}).get("mape", np.nan),
-        }
-
-    data = write_previsions_excel(
-        donnees, previsions, backtesting_data, recommandations,
-        edited=edited,
-    )
-
-    freq_tag = {"Mensuelle": "M", "Trimestrielle": "T", "Annuelle": "A"}[prev_freq]
-    download_button(
-        data,
-        f"Prevision_{country}_{freq_tag}_Q{(pd.Timestamp.now().month - 1) // 3 + 1}_{pd.Timestamp.now().year}.xlsx",
-        "📥 Télécharger les prévisions",
-    )
+    contexte = configurer(st.session_state.setdefault("previsions", {}))
+    if contexte:
+        afficher(contexte)

@@ -1,706 +1,356 @@
-"""Module 4 — Agrégation CEMAC (ICAE + PIB Nowcast)."""
-import streamlit as st
+"""Module 4 — Agrégation CEMAC (ICAE et PIB Nowcast)."""
+
 import pandas as pd
-import numpy as np
 import plotly.graph_objects as go
-from pathlib import Path
+import streamlit as st
 
-from config import (CONSOLIDES, COUNTRY_CODES, COUNTRY_NAMES,
-                    PIB_2014, PIB_REF_YEAR, POIDS_PIB, CLOUD_MODE, CEMAC_TEMPLATE)
-from core.cemac_engine import compute_icae_cemac, quarterly_cemac
-from core.icae_engine import run_icae_pipeline
-from io_utils.excel_reader import (
-    list_sheets, load_country_file, read_consignes, read_codification,
-    read_donnees_calcul, rename_columns_to_codes,
-)
-from io_utils.excel_writer import write_cemac_excel
-from ui.charts import chart_icae_monthly, chart_ga_bars
-from ui.components import download_button
+from config import (
+    ANNEE_BASE_CEMAC, CEMAC_TEMPLATE, COUNTRY_CODES, ENCRE, PIB_2014, PIB_REF_YEAR,
+    etiquette_pays, nom_pays)
+from core.cemac_engine import compute_icae_cemac, contributions_pays, quarterly_cemac
+from core.icae_engine import calculer_pays
+from core.nowcast_engine import serie_prolongee
+from core.periodes import label_trimestre, mois_annee
+from io_utils.excel_reader import lire_pib_annuel, noms_feuilles
+from io_utils.export_cemac import ecrire_classeur_cemac
+from ui.acces import acces_cemac
+from ui.charts import chart_contributions, chart_ga, chart_ga_pays, chart_icae, couleur_serie
+from ui.components import erreur_calcul, telecharger
+from ui.etat import choisir_mois, dossiers, empreinte, fichiers_du_dossier, icae_date, lire
 
-_COUNTRY_COLORS = {
-    "CMR": "#4472C4", "RCA": "#ED7D31", "CNG": "#A5A5A5",
-    "GAB": "#FFC000", "GNQ": "#5B9BD5", "TCD": "#70AD47",
-}
+if not acces_cemac():
+    st.error("🔒 Votre compte n'a pas accès à l'agrégat CEMAC.")
+    st.stop()
 
 
-def _process_country_file(source):
-    """Traite un fichier ICAE pays (chemin ou file-like) → (icae_series, dates, err) ou None."""
-    try:
-        if hasattr(source, 'seek'):
-            source.seek(0)
-        _sh = list_sheets(source)
-        if hasattr(source, 'seek'):
-            source.seek(0)
-        if "Donnees_calcul" not in _sh:
-            return None, None, f"Feuille 'Donnees_calcul' absente. Feuilles trouvées : {_sh}"
-        consignes = read_consignes(source) if "Consignes" in _sh else {"base_year": 2023}
-        if hasattr(source, 'seek'):
-            source.seek(0)
-        codif = read_codification(source) if "Codification" in _sh else pd.DataFrame()
-        if hasattr(source, 'seek'):
-            source.seek(0)
-        donnees = read_donnees_calcul(source)
-        if not codif.empty:
-            donnees = rename_columns_to_codes(donnees, codif)
+@st.cache_data(show_spinner=False, max_entries=16)
+def icae_fichier(contenu: bytes, nom: str) -> tuple:
+    """(pays, ICAE mensuel indexé par date, avertissements) avec les réglages du classeur."""
+    lu = lire(contenu, nom)
+    if lu["pays"] is None:
+        raise ValueError("pays non reconnu, ni par le nom du fichier, ni par les codes")
+    r = calculer_pays(lu["donnees"], lu["codification"], lu["base_year"], lu["sigma_mode"])
+    r = r["results"]
+    return lu["pays"], pd.Series(r["icae"].values, index=pd.DatetimeIndex(r["dates"])), \
+        lu["avertissements"]
 
-        base_year = consignes.get("base_year", 2023)
-        dates = pd.to_datetime(donnees["Date"])
-        base_mask = dates.dt.year == base_year
-        base_indices = donnees.index[base_mask]
-        if len(base_indices) > 0:
-            base_rows = range(base_indices[0], base_indices[-1] + 1)
-        else:
-            bs = consignes.get("base_rows_start", 124) - 16
-            be = consignes.get("base_rows_end", 135) - 16
-            base_rows = range(bs, be + 1)
 
-        priors = pd.Series(dtype=float)
-        if not codif.empty and "Code" in codif.columns and "PRIOR" in codif.columns:
-            priors = pd.Series(
-                codif["PRIOR"].values, index=codif["Code"].values, dtype=float,
-            ).fillna(0)
-        else:
-            data_cols = [c for c in donnees.columns if c != "Date"]
-            priors = pd.Series(1.0, index=data_cols)
+def rassembler() -> dict:
+    """{pays: (ICAE mensuel, provenance)}"""
+    source = st.radio("Source des ICAE", ["Dossier des classeurs ICAE", "Importer des fichiers",
+                                          "Pays déjà calculés"], horizontal=True, key="m4_source")
+    fichiers = []
+    if source == "Importer des fichiers":
+        charges = st.file_uploader("Classeurs ICAE des pays (.xlsx) — plusieurs fichiers à la fois",
+                                   type=["xlsx"], accept_multiple_files=True, key="m4_upload")
+        fichiers = [(f.name, f.getvalue()) for f in charges]
+    elif source == "Dossier des classeurs ICAE":
+        trouves = fichiers_du_dossier(COUNTRY_CODES)
+        if not trouves:
+            st.info("Aucun classeur trouvé dans le dossier. Importez les fichiers.")
+        fichiers = [(n, p.read_bytes()) for n, p in
+                    sorted(trouves.items(), key=lambda x: x[1].stat().st_mtime)]
+    out, barre = {}, st.progress(0.0) if fichiers else None
+    for i, (nom, contenu) in enumerate(fichiers):
+        barre.progress(i / len(fichiers), f"Calcul de {nom}…")
+        try:
+            pays, serie, avert = icae_fichier(contenu, nom)
+        except Exception as e:
+            st.error(f"❌ {nom} : {e}")
+            continue
+        if pays in out:
+            st.warning(f"Deux fichiers pour {nom_pays(pays)} : « {nom} » est utilisé, "
+                       f"« {out[pays][1]} » est ignoré.")
+        out[pays] = (serie, nom)
+        for a in avert:
+            st.warning(f"{nom} : {a}")
+    if barre:
+        barre.empty()
+    session = dossiers()
+    if source == "Pays déjà calculés" and not session:
+        st.info("Aucun pays n'a encore été calculé dans le Module 1.")
+    elif session and (source == "Pays déjà calculés" or st.toggle(
+            "Remplacer par les résultats calculés pendant la session ("
+            + ", ".join(session) + ")", True, key="m4_session",
+            help="Pour utiliser les réglages et les prévisions des Modules 1 et 2.")):
+        for p, d in session.items():
+            out[p] = (icae_date(d), d["nom"] + (" (Module 2, avec prévisions)"
+                                                if d["prevues"] is not None else " (Module 1)"))
+    return {p: out[p] for p in COUNTRY_CODES if p in out}
 
-        results = run_icae_pipeline(
-            donnees=donnees, priors=priors,
-            base_year=base_year, base_rows=base_rows,
-        )
-        icae = results["icae"]
-        icae.index = dates
-        return icae, dates, None
-    except Exception as exc:
-        import traceback
-        return None, None, traceback.format_exc()
+
+# ── PIB Nowcast ───────────────────────────────────────────────────────────
+def pib_nowcast() -> None:
+    """Agrégation des nowcasts des pays. Ne dépend pas du calcul de l'ICAE CEMAC."""
+    st.header("PIB Nowcast")
+    nowcasts = {p: n for p, n in st.session_state.get("nowcast", {}).items() if p in COUNTRY_CODES}
+    if not nowcasts:
+        st.info("Lancez le **Module 3** pour un ou plusieurs pays : leurs nowcasts sont agrégés ici.")
+        return
+    communs = [x for x in ("Bridge", "U-MIDAS", "PC", "DFM")
+               if all(x in n["modeles"] for n in nowcasts.values())]
+    if not communs:
+        st.warning("Aucun modèle n'a été estimé pour tous les pays.")
+        return
+    modele_nc = st.selectbox("Modèle", communs, key="m4_modele")
+    prol = pd.DataFrame({p: serie_prolongee(n["pib"], n["modeles"][modele_nc]["forecast"])
+                         for p, n in nowcasts.items()}).sort_index()
+    dernier = {p: n["pib"].dropna().index[-1] for p, n in nowcasts.items()}
+    absents = [nom_pays(p) for p in COUNTRY_CODES if p not in nowcasts]
+    nom_total = "CEMAC" if not absents else "Total des pays disponibles"
+    if absents:
+        st.warning("Nowcast absent pour : " + ", ".join(absents) + ". Le total affiché ne porte que sur "
+                   + ", ".join(nom_pays(p) for p in nowcasts) + ".")
+    complet = prol.dropna()
+    somme = complet.sum(axis=1)
+    ga_tot = (somme / somme.shift(4) - 1) * 100
+    ga_pays = (prol / prol.shift(4) - 1) * 100
+    idx = ga_pays.dropna(how="all").index[-16:]
+    fig = go.Figure()
+    for p in prol:
+        fig.add_trace(go.Scatter(x=[label_trimestre(i) for i in idx], y=ga_pays[p].reindex(idx),
+                                 name=nom_pays(p), line=dict(color=couleur_serie(p), width=2)))
+    fig.add_trace(go.Scatter(x=[label_trimestre(i) for i in idx], y=ga_tot.reindex(idx), name=nom_total,
+                             line=dict(color=ENCRE, width=3), mode="lines+markers"))
+    fig.update_layout(title=f"Glissement annuel du PIB, prolongé par le modèle {modele_nc}",
+                      template="plotly_white", hovermode="x unified", yaxis_title="%",
+                      legend=dict(orientation="h", y=-0.15))
+    fig.update_xaxes(type="category")
+    st.plotly_chart(fig, width="stretch", key="m4_g7")
+    t = prol.reindex(idx).rename(columns=nom_pays)
+    t[f"PIB — {nom_total}"] = somme.reindex(idx)
+    t[f"GA — {nom_total} (%)"] = ga_tot.reindex(idx)
+    t["Nature"] = ["observé" if all(i <= d for d in dernier.values()) else "estimé" if all(
+        i > d for d in dernier.values()) else "en partie estimé" for i in idx]
+    st.dataframe(t.set_axis([label_trimestre(i) for i in idx]).iloc[::-1], width="stretch",
+                 column_config={"_index": "Trimestre"})
+    st.caption("Le total est la somme des PIB trimestriels, sur les trimestres disponibles pour tous "
+               "les pays affichés. Les PIB doivent être dans la même unité.")
+
+
+def terminer() -> None:
+    """Fin de page anticipée : la partie Nowcast reste affichée."""
+    pib_nowcast()
+    st.stop()
 
 
 st.title("🌍 Module 4 — Agrégation CEMAC")
+st.header("1. ICAE des pays")
+icaes = rassembler()
+if not icaes:
+    terminer()
+bornes = {p: (s.dropna().index[0], s.dropna().index[-1]) for p, (s, _) in icaes.items()}
+st.dataframe(pd.DataFrame([{
+    "Pays": etiquette_pays(p), "Source": icaes[p][1], "Début": mois_annee(a), "Fin": mois_annee(b),
+    "Minimum": icaes[p][0].min(), "Maximum": icaes[p][0].max()} for p, (a, b) in bornes.items()]),
+    width="stretch", hide_index=True)
+hors = [nom_pays(p) for p, (s, _) in icaes.items()
+        if s.loc["2015":].max() > 200 or s.loc["2015":].min() < 50]
+if hors:
+    st.warning("Valeurs hors de l'intervalle 50–200 depuis 2015 pour : " + ", ".join(hors)
+               + ". Vérifiez les données sources ou l'année de base.")
+manquants = [nom_pays(p) for p in COUNTRY_CODES if p not in icaes]
+if manquants:
+    st.warning("Pays manquants : " + ", ".join(manquants) + ". L'agrégat ne porterait pas sur "
+               "l'ensemble de la CEMAC.")
 
-# ── Source ────────────────────────────────────────────────────────────────
-st.header("1. Données ICAE")
+# ── Paramètres ────────────────────────────────────────────────────────────
+st.header("2. Paramètres")
+cle_pays = "_".join(icaes)
+inclus = st.multiselect("Pays inclus", list(icaes), list(icaes), format_func=etiquette_pays,
+                        key=f"m4_inclus_{cle_pays}")
+if not inclus:
+    st.warning("Choisissez au moins un pays.")
+    terminer()
+debut_tot = min(bornes[p][0] for p in inclus)
+fin_tot = max(bornes[p][1] for p in inclus)
+debut_com = max(bornes[p][0] for p in inclus)
+fin_com = min(bornes[p][1] for p in inclus)
+if debut_com >= fin_com:
+    st.error("Les pays choisis n'ont aucune période commune.")
+    terminer()
+mois = list(pd.date_range(debut_tot, fin_tot, freq="MS"))
+c1, c2, c3 = st.columns(3)
+k = f"{'_'.join(inclus)}_{debut_tot:%y%m}_{fin_tot:%y%m}_{debut_com:%y%m}_{fin_com:%y%m}"
+with c1:
+    debut = choisir_mois("Début", mois, mois.index(debut_com), f"m4_debut_{k}")
+with c2:
+    fin = choisir_mois("Fin", mois, mois.index(fin_com), f"m4_fin_{k}")
+st.caption(f"Période couverte par tous les pays : {mois_annee(debut_com)} – {mois_annee(fin_com)}.")
+if debut >= fin:
+    st.error("Le début doit précéder la fin.")
+    terminer()
+if debut < debut_com or fin > fin_com:
+    st.warning("Hors de la période commune, l'agrégat ne porte que sur les pays disponibles : les "
+               "évolutions mêlent croissance et changement de composition.")
+annees = [a for a in range(debut.year, fin.year + 1)
+          if max(debut, debut_com) <= pd.Timestamp(a, 1, 1)
+          and pd.Timestamp(a, 12, 1) <= min(fin, fin_com)]
+if not annees:
+    st.error("Aucune année complète commune à tous les pays dans cette période.")
+    terminer()
+with c3:
+    base_year = st.selectbox(
+        "Année de base commune", annees, key=f"m4_base_{debut:%y%m}_{fin:%y%m}_{k}",
+        index=annees.index(ANNEE_BASE_CEMAC) if ANNEE_BASE_CEMAC in annees else len(annees) - 1,
+        help="Chaque ICAE est ramené à 100 cette année-là avant d'être agrégé.")
 
-has_icae = "icae_monthly" in st.session_state and len(st.session_state["icae_monthly"]) > 0
-
-source_opts = []
-if has_icae:
-    source_opts.append("Données du Module 1")
-source_opts.append("Upload de fichiers")
-if not CLOUD_MODE and CONSOLIDES.exists():
-    source_opts.append("Calcul depuis les fichiers consolidés")
-
-source_mode = st.radio("Source", source_opts, horizontal=True, key="cemac_source")
-
-icae_dict = {}
-dates_dict = {}
-
-if source_mode == "Données du Module 1" and has_icae:
-    icae_dict = st.session_state["icae_monthly"]
-    st.success(f"✅ ICAE disponibles pour : {', '.join(icae_dict.keys())}")
-
-elif source_mode == "Upload de fichiers":
-    st.info("Uploadez les fichiers consolidés ICAE pour chaque pays de la CEMAC.")
-    uploaded_files = {}
-    cols = st.columns(3)
-    for idx, code in enumerate(COUNTRY_CODES):
-        with cols[idx % 3]:
-            f = st.file_uploader(
-                f"{COUNTRY_NAMES[code]} ({code})",
-                type=["xlsx"], key=f"cemac_upload_{code}",
-            )
-            if f is not None:
-                uploaded_files[code] = f
-
-    if not uploaded_files:
-        st.info("Uploadez au moins un fichier consolidé ICAE pour continuer.")
-        # Ne pas appeler st.stop() ici — laisser Streamlit afficher les uploaders
-
-    st.caption(f"📁 {len(uploaded_files)}/{len(COUNTRY_CODES)} fichiers uploadés")
-    progress = st.progress(0)
-    for i, (code, f) in enumerate(uploaded_files.items()):
-        icae_s, dates_s, err = _process_country_file(f)
-        if icae_s is not None:
-            icae_dict[code], dates_dict[code] = icae_s, dates_s
-        else:
-            st.warning(f"⚠️ Erreur pour {code}")
-            if err:
-                with st.expander(f"Détails erreur {code}", expanded=False):
-                    st.code(err)
-        progress.progress((i + 1) / len(uploaded_files))
-
-    if icae_dict:
-        st.session_state["icae_monthly"] = icae_dict
-        st.success(f"✅ ICAE calculés pour : {', '.join(icae_dict.keys())}")
-
-elif source_mode == "Calcul depuis les fichiers consolidés":
-    st.info("Chargement des fichiers consolidés depuis le dossier Livrables...")
-    progress = st.progress(0)
-    for i, code in enumerate(COUNTRY_CODES):
-        fpath = CONSOLIDES / f"ICAE_{code}_Consolide.xlsx"
-        if not fpath.exists():
-            st.warning(f"⚠️ Fichier manquant : {fpath.name}")
-            progress.progress((i + 1) / len(COUNTRY_CODES))
-            continue
-        icae_s, dates_s, err = _process_country_file(fpath)
-        if icae_s is not None:
-            icae_dict[code], dates_dict[code] = icae_s, dates_s
-        else:
-            st.warning(f"⚠️ Erreur pour {code}")
-            if err:
-                with st.expander(f"Détails erreur {code}", expanded=False):
-                    st.code(err)
-        progress.progress((i + 1) / len(COUNTRY_CODES))
-
-    if icae_dict:
-        st.session_state["icae_monthly"] = icae_dict
-        st.success(f"✅ ICAE calculés pour : {', '.join(icae_dict.keys())}")
-
-if not icae_dict:
-    st.warning("Aucun ICAE disponible.")
-    st.stop()
-
-# ── Contrôle qualité : valeurs hors plage [50–200] ───────────────────────
-_out_of_range = []
-for _code, _ser in icae_dict.items():
-    try:
-        _ser_num = pd.to_numeric(_ser, errors="coerce").dropna()
-        if len(_ser_num) == 0:
-            continue
-        _bad_mask = (_ser_num > 200) | (_ser_num < 50)
-        if _bad_mask.any():
-            _bad_vals = _ser_num[_bad_mask]
-            # Récupérer les dates associées si l'index est datetime
-            _idx = _bad_vals.index
-            if hasattr(_idx, "strftime"):
-                _periods_str = ", ".join(_idx.strftime("%b %Y").tolist()[:6])
-            elif hasattr(_idx, "to_timestamp"):
-                _periods_str = ", ".join(
-                    _idx.to_timestamp().strftime("%b %Y").tolist()[:6])
-            else:
-                _periods_str = ", ".join(str(i) for i in _idx.tolist()[:6])
-            if len(_bad_vals) > 6:
-                _periods_str += f" … ({len(_bad_vals)} valeurs au total)"
-            _out_of_range.append({
-                "label": f"**{COUNTRY_NAMES.get(_code, _code)}** ({_code})",
-                "min": _ser_num.min(),
-                "max": _ser_num.max(),
-                "n_bad": int(_bad_mask.sum()),
-                "periods": _periods_str,
-            })
-    except Exception:
-        pass
-
-if _out_of_range:
-    with st.expander("⚠️ Valeurs ICAE hors plage [50–200] détectées — cliquer pour détails",
-                     expanded=True):
-        st.warning(
-            "Un ICAE correctement calculé (base 100) reste normalement entre **50 et 200**. "
-            "Les séries suivantes présentent des valeurs atypiques :"
-        )
-        for _item in _out_of_range:
-            st.markdown(
-                f"- {_item['label']} : min={_item['min']:.1f}, max={_item['max']:.1f} "
-                f"— **{_item['n_bad']} période(s) concernée(s)** : {_item['periods']}"
-            )
-        st.caption(
-            "Causes possibles : année de base incorrecte dans le fichier consolidé, "
-            "variable aberrante non neutralisée, ou fichier non mis à jour."
-        )
-
-# ── Période commune ──────────────────────────────────────────────────────
-st.header("2. Période de calcul")
-
-_country_ranges = {}
-for code, series in icae_dict.items():
-    if hasattr(series, "index"):
-        idx = pd.to_datetime(series.index)
-        valid = idx[series.notna().values] if hasattr(series, "notna") else idx
-        if len(valid) > 0:
-            _country_ranges[code] = (valid.min(), valid.max())
-
-if _country_ranges:
-    _common_start = max(r[0] for r in _country_ranges.values())
-    _common_end = min(r[1] for r in _country_ranges.values())
-    _total_start = min(r[0] for r in _country_ranges.values())
-    _total_end = max(r[1] for r in _country_ranges.values())
-
-    with st.expander("📅 Alignement temporel des séries pays", expanded=True):
-        _range_rows = []
-        for code, (s, e) in _country_ranges.items():
-            _range_rows.append({
-                "Pays": COUNTRY_NAMES.get(code, code),
-                "Début": s.strftime("%Y-%m"),
-                "Fin": e.strftime("%Y-%m"),
-            })
-        st.dataframe(pd.DataFrame(_range_rows), use_container_width=True,
-                     hide_index=True)
-        # Vérifier si les séries ont des périodes différentes
-        _starts = [r[0] for r in _country_ranges.values()]
-        _ends = [r[1] for r in _country_ranges.values()]
-        _all_same = (max(_starts) == min(_starts)) and (max(_ends) == min(_ends))
-        if _all_same:
-            st.info(
-                f"Toutes les séries couvrent la même période : "
-                f"**{_common_start.strftime('%Y-%m')}** — **{_common_end.strftime('%Y-%m')}**."
-            )
-        else:
-            st.warning(
-                f"**Les séries ne couvrent pas toutes la même période.**  \n"
-                f"- Période commune : **{_common_start.strftime('%Y-%m')}** — "
-                f"**{_common_end.strftime('%Y-%m')}**  \n"
-                f"- Étendue totale : {_total_start.strftime('%Y-%m')} — {_total_end.strftime('%Y-%m')}  \n\n"
-                f"L'ICAE CEMAC est calculé comme une moyenne pondérée des pays **disponibles** "
-                f"pour chaque mois. Les mois où certains pays n'ont pas de données seront "
-                f"agrégés avec un sous-ensemble de pays, ce qui peut affecter la comparabilité "
-                f"de la série dans le temps."
-            )
-
-    _pc1, _pc2 = st.columns(2)
-    with _pc1:
-        _cemac_start = pd.Timestamp(st.date_input(
-            "Début", value=_common_start.date(),
-            min_value=_total_start.date(), max_value=_total_end.date(),
-            key="cemac_start_date",
-        ))
-    with _pc2:
-        _cemac_end = pd.Timestamp(st.date_input(
-            "Fin", value=_common_end.date(),
-            min_value=_total_start.date(), max_value=_total_end.date(),
-            key="cemac_end_date",
-        ))
-
-    icae_dict_filtered = {}
-    for code, series in icae_dict.items():
-        if hasattr(series, "index"):
-            idx = pd.to_datetime(series.index)
-            mask = (idx >= _cemac_start) & (idx <= _cemac_end)
-            icae_dict_filtered[code] = series[mask]
-    icae_dict = icae_dict_filtered
-else:
-    _total_start = None
-    _total_end = None
-
-# ── Pondérations ─────────────────────────────────────────────────────────
-st.header("3. Pondérations PIB")
-
-# Option : recalculer les poids depuis un fichier PIB externe
-with st.expander("📂 Recalculer les poids depuis un fichier PIB", expanded=False):
-    st.caption(
-        "Uploadez un fichier Excel contenant une colonne **Pays/Code** et des colonnes "
-        "d'années (ex : 2014, 2015, …). Choisissez l'année de référence pour recalculer les poids."
-    )
-    _pib_file = st.file_uploader(
-        "Fichier PIB (xlsx)", type=["xlsx"], key="cemac_pib_upload"
-    )
-    if _pib_file is not None:
+st.subheader("Pondérations")
+pib, annee_pib, cle_pib = dict(PIB_2014), PIB_REF_YEAR, "defaut"
+with st.expander("📂 Utiliser les PIB d'un fichier"):
+    st.caption("Tableau annuel : années en lignes et pays en colonnes, ou l'inverse. Les pays sont "
+               "reconnus par leur code ou leur nom.")
+    f = st.file_uploader("Fichier du PIB (.xlsx)", type=["xlsx"], key="m4_pib")
+    if f:
+        contenu = f.getvalue()
         try:
-            _pib_sheets = list_sheets(_pib_file)
-            _pib_file.seek(0)
-            _pib_sheet = st.selectbox("Feuille", _pib_sheets, key="cemac_pib_sheet")
-            _pib_file.seek(0)
-            _pib_raw = pd.read_excel(_pib_file, sheet_name=_pib_sheet, engine="openpyxl")
-            st.dataframe(_pib_raw.head(8), use_container_width=True)
+            feuilles = noms_feuilles(contenu)
+            feuille = st.selectbox("Feuille", feuilles, key=f"m4_pib_f_{empreinte(contenu)}")
+            t = lire_pib_annuel(contenu, feuille)
+            absents = [nom_pays(p) for p in inclus if p not in t.columns]
+            if absents:
+                raise ValueError("PIB absent pour : " + ", ".join(absents))
+            ok = [int(a) for a in t.index[(t[inclus] > 0).all(axis=1)]]
+            if not ok:
+                raise ValueError("aucune année n'a de PIB pour tous les pays inclus")
+            an = st.selectbox("Année des poids", ok[::-1], key=f"m4_pib_a_{empreinte(contenu)}",
+                              index=ok[::-1].index(int(PIB_REF_YEAR))
+                              if int(PIB_REF_YEAR) in ok else 0)
+            pib = {p: float(t.loc[an].get(p, float("nan"))) for p in COUNTRY_CODES}
+            annee_pib, cle_pib = str(an), f"{empreinte(contenu)}_{feuille}_{an}"
+            st.success(f"✅ PIB {an} appliqués.")
+        except ValueError as e:
+            st.error(f"❌ {e}. Les poids par défaut sont conservés.")
+col = f"PIB {annee_pib} (milliards FCFA)"
+edite = st.data_editor(
+    pd.DataFrame({"Code": inclus, "Pays": [nom_pays(p) for p in inclus],
+                  col: [pib[p] for p in inclus]}),
+    disabled=["Code", "Pays"], hide_index=True, width="stretch",
+    key=f"m4_poids_{cle_pib}_{'_'.join(inclus)}",
+    column_config={col: st.column_config.NumberColumn(col, min_value=0.0, format="%.2f")})
+pib = {p: float(x) if pd.notna(x) else 0.0 for p, x in zip(edite["Code"], edite[col])}
+total = sum(pib.values())
+if total <= 0 or min(pib.values()) <= 0:
+    st.error("Chaque pays inclus doit avoir un PIB positif.")
+    terminer()
+poids = {p: x / total for p, x in pib.items()}
+st.caption("Poids : " + " · ".join(f"{nom_pays(p)} {100 * w:.1f} %".replace(".", ",")
+                                   for p, w in poids.items()))
 
-            # Détecter la colonne pays (premier mot-clé)
-            _id_col = _pib_raw.columns[0]
-            _year_cols = [c for c in _pib_raw.columns[1:]
-                          if str(c).strip().isdigit() or
-                          (isinstance(c, (int, float)) and not np.isnan(c))]
-            if _year_cols:
-                _ref_year = st.selectbox(
-                    "Année de référence pour les poids",
-                    [str(int(float(c))) for c in _year_cols],
-                    key="cemac_pib_year",
-                )
-                if st.button("✅ Appliquer les poids", key="apply_pib_weights"):
-                    _chosen_col = None
-                    for c in _pib_raw.columns:
-                        if str(c).strip() == _ref_year or str(int(float(c))) == _ref_year:
-                            _chosen_col = c
-                            break
-                    if _chosen_col is not None:
-                        _new_pibs = {}
-                        for _, row_p in _pib_raw.iterrows():
-                            code_raw = str(row_p[_id_col]).strip().upper()
-                            # Match souple : code pays ou nom pays
-                            matched = None
-                            for cc in COUNTRY_CODES:
-                                if cc in code_raw or COUNTRY_NAMES[cc].upper() in code_raw:
-                                    matched = cc
-                                    break
-                            if matched:
-                                try:
-                                    _new_pibs[matched] = float(row_p[_chosen_col])
-                                except (ValueError, TypeError):
-                                    pass
-                        if _new_pibs:
-                            st.session_state["cemac_custom_pib"] = _new_pibs
-                            st.session_state["cemac_pib_year"] = _ref_year
-                            st.success(f"✅ PIB {_ref_year} appliqués pour : {list(_new_pibs.keys())}")
-        except Exception as _e:
-            st.warning(f"Erreur lecture fichier PIB : {_e}")
+# ── Calcul ────────────────────────────────────────────────────────────────
+st.header("3. Calcul")
+param = (debut, fin, base_year, tuple(pib.items()), tuple(
+    (p, icaes[p][1], round(float(icaes[p][0].sum()), 6)) for p in inclus))
+if st.button("🚀 Calculer l'ICAE CEMAC", type="primary", key="m4_calcul"):
+    try:
+        m = compute_icae_cemac({p: icaes[p][0].loc[debut:fin] for p in inclus}, poids, base_year)
+        q = quarterly_cemac(m, poids)
+        prevus = [d for d in (dossiers().get(p) for p in inclus if "Module 2" in icaes[p][1]) if d]
+        prevu = min((d["donnees"]["Date"][d["prevues"][d["calcul"]["results"]["active_cols"]]
+                                          .any(axis=1).values].min() for d in prevus), default=None)
+        n = st.session_state["m4_n"] = st.session_state.get("m4_n", 0) + 1
+        st.session_state["cemac"] = dict(
+            mensuel=m, trimestriel=q, poids=poids, pib=pib, annee_pib=annee_pib,
+            base_year=base_year,
+            versions={p: d["version"] for p, d in dossiers().items()
+                      if p in inclus and "(Module" in icaes[p][1]},
+            sources={p: icaes[p][1] for p in inclus}, param=param, version=n,
+            contrib_mens=contributions_pays(m, poids, 12), contrib_trim=contributions_pays(q, poids, 4),
+            premier_prevu=label_trimestre(prevu) if pd.notna(prevu) else None)
+        st.success("✅ ICAE CEMAC calculé.")
+    except Exception as e:
+        erreur_calcul(e)
+        terminer()
+if "cemac" not in st.session_state:
+    terminer()
+r = st.session_state["cemac"]
+if r["param"] != param:
+    st.warning("⚠️ Les résultats ci-dessous correspondent à d'autres données ou paramètres. "
+               "Relancez le calcul pour les mettre à jour.")
 
-# Initialiser les valeurs PIB (custom ou défaut)
-_base_pib = st.session_state.get("cemac_custom_pib", PIB_2014)
-_pib_ref_year = st.session_state.get("cemac_pib_year", PIB_REF_YEAR)
-_pib_label = f"PIB {_pib_ref_year} (Mds FCFA)"
+# ── Résultats ─────────────────────────────────────────────────────────────
+m, q, pays = r["mensuel"], r["trimestriel"], list(r["poids"])
+v = r["version"]
+st.header("4. Résultats")
+if len(pays) < len(COUNTRY_CODES):
+    st.warning("Agrégat partiel : " + ", ".join(nom_pays(p) for p in pays) + ".")
+c1, c2 = st.columns(2)
+with c1:
+    a = choisir_mois("Afficher depuis", list(m.index), 0, f"m4_aff_debut_{v}")
+with c2:
+    b = choisir_mois("jusqu'à", list(m.index), len(m) - 1, f"m4_aff_fin_{v}")
+if a > b:
+    st.error("Le début de l'affichage doit précéder la fin.")
+    terminer()
+mv = (m.index >= a) & (m.index <= b)
+qv = (q["quarter"].dt.end_time >= a) & (q["quarter"].dt.start_time <= b)
+ok = q[q["complet"] & q["GA_Trim"].notna()]
+if len(ok):
+    t = ok.iloc[-1]
+    c1, c2, c3 = st.columns(3)
+    c1.metric(f"ICAE CEMAC — {t['Trimestre']}", f"{t['ICAE_CEMAC']:.1f}".replace(".", ","))
+    c2.metric("Glissement annuel", f"{t['GA_Trim']:+.1f} %".replace(".", ","))
+    c3.metric("Glissement trimestriel", f"{t['GT_Trim']:+.1f} %".replace(".", ","))
 
-poids_data = []
-for code in COUNTRY_CODES:
-    poids_data.append({
-        "Code": code,
-        "Pays": COUNTRY_NAMES[code],
-        _pib_label: _base_pib.get(code, PIB_2014[code]),
-        "Poids (%)": round(_base_pib.get(code, PIB_2014[code]) /
-                           sum(_base_pib.get(c, PIB_2014[c]) for c in COUNTRY_CODES) * 100, 2),
-    })
-
-poids_df = pd.DataFrame(poids_data)
-edited_poids = st.data_editor(poids_df, key="cemac_poids",
-                              use_container_width=True, num_rows="fixed")
-
-pib_edited = dict(zip(edited_poids["Code"], edited_poids[_pib_label]))
-total_pib = sum(pib_edited.values())
-poids = {code: pib_edited[code] / total_pib for code in pib_edited}
-
-pays_inclus = st.multiselect(
-    "Pays inclus", COUNTRY_CODES,
-    default=[c for c in COUNTRY_CODES if c in icae_dict],
-    key="cemac_pays",
-)
-
-# ── Calcul CEMAC ─────────────────────────────────────────────────────────
-st.header("4. Calcul ICAE CEMAC")
-
-if st.button("🚀 Calculer l'ICAE CEMAC", type="primary", key="run_cemac"):
-    filtered = {k: v for k, v in icae_dict.items() if k in pays_inclus}
-    filtered_poids = {k: v for k, v in poids.items() if k in pays_inclus}
-    total_w = sum(filtered_poids.values())
-    filtered_poids = {k: v / total_w for k, v in filtered_poids.items()}
-
-    result_df = compute_icae_cemac(filtered, filtered_poids)
-
-    if result_df.empty:
-        st.error("Pas assez de données pour calculer l'ICAE CEMAC.")
-        st.stop()
-
-    st.session_state["cemac_result"] = result_df
-    st.session_state["cemac_computed_poids"] = filtered_poids
-    st.success("✅ ICAE CEMAC calculé !")
-
-# ── Résultats ────────────────────────────────────────────────────────────
-if "cemac_result" not in st.session_state:
-    st.stop()
-
-result_df = st.session_state["cemac_result"]
-
-st.header("5. Résultats ICAE CEMAC")
-
-st.subheader("📅 Fenêtre d'affichage")
-_res_dates = pd.to_datetime(result_df.index)
-_res_min, _res_max = _res_dates.min(), _res_dates.max()
-
-_gc1, _gc2 = st.columns(2)
-with _gc1:
-    _graph_start = pd.Timestamp(st.date_input(
-        "Début d'affichage", value=_res_min.date(),
-        min_value=_res_min.date(), max_value=_res_max.date(),
-        key="cemac_graph_start",
-    ))
-with _gc2:
-    _graph_end = pd.Timestamp(st.date_input(
-        "Fin d'affichage", value=_res_max.date(),
-        min_value=_res_min.date(), max_value=_res_max.date(),
-        key="cemac_graph_end",
-    ))
-
-_graph_mask = (_res_dates >= _graph_start) & (_res_dates <= _graph_end)
-_disp_df = result_df[_graph_mask]
-
-_poids_used = st.session_state.get("cemac_computed_poids", POIDS_PIB)
-
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
-    "📈 ICAE mensuel",
-    "📊 GA mensuel",
-    "📊 Contributions pays (mensuel)",
-    "📈 ICAE trimestriel",
-    "📊 GA trimestriel",
-    "📊 Contributions pays (trimestriel)",
-    "📋 Données",
-])
-
-with tab1:
-    fig = chart_icae_monthly(
-        _disp_df.index, _disp_df["ICAE_CEMAC"],
-        title="ICAE CEMAC — Agrégé pondéré",
-    )
-    for code in COUNTRY_CODES:
-        if code in _disp_df.columns and code in pays_inclus:
-            fig.add_scatter(x=_disp_df.index, y=_disp_df[code],
-                           mode="lines", name=COUNTRY_NAMES.get(code, code),
-                           opacity=0.5)
-    st.plotly_chart(fig, use_container_width=True)
-
-with tab2:
-    fig_ga = chart_ga_bars(
-        _disp_df.index, _disp_df["GA"],
-        title="ICAE CEMAC — Glissement annuel mensuel (%)",
-    )
-    st.plotly_chart(fig_ga, use_container_width=True)
-
-with tab3:
-    # Calculer les contributions sur le result_df COMPLET pour éviter les NaN
-    # dus au shift(12) sur les bords de la fenêtre filtrée
-    _full_dates = pd.to_datetime(result_df.index)
-    fig_contrib = go.Figure()
-    for code in COUNTRY_CODES:
-        if code in result_df.columns and code in pays_inclus:
-            ga_full = (result_df[code] / result_df[code].shift(12) - 1) * 100
-            ga_full.index = _full_dates
-            contrib_full = ga_full * _poids_used.get(code, 0)
-            # Filtrer sur la fenêtre d'affichage
-            contrib_disp = contrib_full[_graph_mask]
-            fig_contrib.add_trace(go.Bar(
-                x=_disp_df.index, y=contrib_disp,
-                name=f"{COUNTRY_NAMES.get(code, code)} ({round(_poids_used.get(code, 0) * 100, 1)}%)",
-                marker_color=_COUNTRY_COLORS.get(code, "#888"),
-            ))
-    # Courbe GA CEMAC
-    fig_contrib.add_trace(go.Scatter(
-        x=_disp_df.index, y=_disp_df["GA"],
-        mode="lines+markers", name="GA CEMAC (%)",
-        line=dict(color="#C00000", width=3),
-    ))
-    fig_contrib.update_layout(
-        barmode="relative",
-        title="Contributions pays au GA de l'ICAE CEMAC — mensuel (%)",
-        xaxis_title="Date", yaxis_title="Contribution / GA (%)",
-        template="plotly_white", hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=-0.28,
-                    xanchor="center", x=0.5),
-    )
-    st.plotly_chart(fig_contrib, use_container_width=True)
-
-# ── Trimestriel ──────────────────────────────────────────────────────────
-dates_idx_full = pd.to_datetime(result_df.index)
-q_cemac = quarterly_cemac(result_df, dates_idx_full)
-st.session_state["cemac_quarterly"] = q_cemac
-
-# Filtrer les trimestres sur la fenêtre d'affichage
-_q_dates = pd.to_datetime([
-    str(t) for t in q_cemac.get("Trimestre", q_cemac.index)
-], errors="coerce")
-# Si Trimestre est une colonne text, parser proprement
-if "Trimestre" in q_cemac.columns:
-    _q_start_mask = pd.Series(True, index=q_cemac.index)
-    _q_end_mask = pd.Series(True, index=q_cemac.index)
-    _q_disp = q_cemac.copy()
-else:
-    _q_disp = q_cemac.copy()
-
-with tab4:
-    # ICAE trimestriel
-    _icae_col = "ICAE_Trim" if "ICAE_Trim" in q_cemac.columns else (
-        "icae_cemac_trim" if "icae_cemac_trim" in q_cemac.columns else
-        q_cemac.select_dtypes("number").columns[0] if not q_cemac.select_dtypes("number").empty
-        else None
-    )
-    _trim_col = "Trimestre" if "Trimestre" in q_cemac.columns else q_cemac.columns[0]
-    if _icae_col:
-        fig_q = go.Figure()
-        fig_q.add_trace(go.Scatter(
-            x=_q_disp[_trim_col].astype(str), y=_q_disp[_icae_col],
-            mode="lines+markers", name="ICAE CEMAC trim.",
-            line=dict(color="#1F4E79", width=2),
-        ))
-        fig_q.update_layout(
-            title="ICAE CEMAC — Trimestriel",
-            xaxis_title="Trimestre", yaxis_title="Indice",
-            template="plotly_white",
-        )
-        st.plotly_chart(fig_q, use_container_width=True)
-    st.dataframe(_q_disp, use_container_width=True, hide_index=True)
-
-with tab5:
-    # GA trimestriel CEMAC + pays
-    _ga_trim_col = "GA_Trim" if "GA_Trim" in q_cemac.columns else None
-    fig_ga_q = go.Figure()
-    if _ga_trim_col:
-        fig_ga_q.add_trace(go.Bar(
-            x=_q_disp[_trim_col].astype(str), y=_q_disp[_ga_trim_col],
-            name="GA CEMAC trim. (%)",
-            marker_color="#C00000",
-        ))
-    # GA trimestriel par pays
-    for code in COUNTRY_CODES:
-        if code in q_cemac.columns and code in pays_inclus:
-            _ga_p = (q_cemac[code] / q_cemac[code].shift(4) - 1) * 100
-            fig_ga_q.add_trace(go.Scatter(
-                x=_q_disp[_trim_col].astype(str), y=_ga_p.values,
-                mode="lines+markers",
-                name=f"{COUNTRY_NAMES.get(code, code)}",
-                marker_color=_COUNTRY_COLORS.get(code, "#888"),
-                opacity=0.75,
-            ))
-    fig_ga_q.update_layout(
-        barmode="overlay",
-        title="GA de l'ICAE CEMAC — Trimestriel (%)",
-        xaxis_title="Trimestre", yaxis_title="GA (%)",
-        template="plotly_white", hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=-0.28,
-                    xanchor="center", x=0.5),
-    )
-    st.plotly_chart(fig_ga_q, use_container_width=True)
-
-    # Tableau GA trimestriel
-    ga_trim_data = {_trim_col: _q_disp[_trim_col].astype(str).tolist()}
-    for code in COUNTRY_CODES:
-        if code in q_cemac.columns:
-            ga_trim_data[COUNTRY_NAMES.get(code, code)] = (
-                (q_cemac[code] / q_cemac[code].shift(4) - 1) * 100
-            ).round(2).tolist()
-    if _ga_trim_col:
-        ga_trim_data["CEMAC"] = q_cemac[_ga_trim_col].round(2).tolist()
-    st.dataframe(pd.DataFrame(ga_trim_data).tail(8),
-                 use_container_width=True, hide_index=True)
-
-with tab6:
-    # Contributions pays trimestrielles
-    fig_contrib_q = go.Figure()
-    for code in COUNTRY_CODES:
-        if code in q_cemac.columns and code in pays_inclus:
-            ga_p_q = (q_cemac[code] / q_cemac[code].shift(4) - 1) * 100
-            contrib_p_q = ga_p_q * _poids_used.get(code, 0)
-            fig_contrib_q.add_trace(go.Bar(
-                x=_q_disp[_trim_col].astype(str), y=contrib_p_q.values,
-                name=f"{COUNTRY_NAMES.get(code, code)} ({round(_poids_used.get(code, 0) * 100, 1)}%)",
-                marker_color=_COUNTRY_COLORS.get(code, "#888"),
-            ))
-    if _ga_trim_col:
-        fig_contrib_q.add_trace(go.Scatter(
-            x=_q_disp[_trim_col].astype(str), y=_q_disp[_ga_trim_col],
-            mode="lines+markers", name="GA CEMAC trim. (%)",
-            line=dict(color="#C00000", width=3),
-        ))
-    fig_contrib_q.update_layout(
-        barmode="relative",
-        title="Contributions pays au GA de l'ICAE CEMAC — trimestriel (%)",
-        xaxis_title="Trimestre", yaxis_title="Contribution / GA (%)",
-        template="plotly_white", hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=-0.28,
-                    xanchor="center", x=0.5),
-    )
-    st.plotly_chart(fig_contrib_q, use_container_width=True)
-
-with tab7:
-    st.dataframe(result_df, use_container_width=True)
-
-# ── PIB Nowcast CEMAC ────────────────────────────────────────────────────
-_has_nowcast = (
-    "nowcast_results" in st.session_state
-    and "nowcast_pib" in st.session_state
-    and len(st.session_state["nowcast_results"]) > 0
-)
-
-if _has_nowcast:
-    st.header("6. PIB Nowcast CEMAC")
-    st.info(
-        "Les données Nowcast suivantes proviennent du Module 3. "
-        "Seuls les pays ayant un Nowcast calculé sont affichés."
-    )
-
-    _nw_results = st.session_state["nowcast_results"]   # {pays: {modele: {forecast, ...}}}
-    _nw_pib = st.session_state["nowcast_pib"]           # {pays: pd.Series PIB obs}
-
-    # Sélection du modèle à afficher (exclure les clés internes)
-    _all_models = sorted({
-        m for res in _nw_results.values() for m in res.keys()
-        if not m.startswith("_")
-    })
-    _sel_model = st.selectbox("Modèle Nowcast à afficher",
-                              _all_models, key="cemac_nw_model") if _all_models else None
-
-    # Onglets mensuel/trimestriel pour le Nowcast
-    _nwtab1, _nwtab2 = st.tabs(["📈 PIB Nowcast — Niveaux", "📊 PIB Nowcast — Taux de croissance (GA)"])
-
-    with _nwtab1:
-        fig_nw = go.Figure()
-        for code, pib_obs in _nw_pib.items():
-            if code not in pays_inclus:
-                continue
-            fig_nw.add_trace(go.Scatter(
-                x=[str(p) for p in pib_obs.index],
-                y=pib_obs.values,
-                mode="lines", name=f"PIB obs. {COUNTRY_NAMES.get(code, code)}",
-                line=dict(color=_COUNTRY_COLORS.get(code, "#888"), dash="solid"),
-            ))
-            if _sel_model and code in _nw_results and _sel_model in _nw_results[code]:
-                fc = _nw_results[code][_sel_model]["forecast"]
-                fig_nw.add_trace(go.Scatter(
-                    x=[str(p) for p in fc.index],
-                    y=fc.values,
-                    mode="lines+markers",
-                    name=f"Nowcast {code} ({_sel_model})",
-                    line=dict(color=_COUNTRY_COLORS.get(code, "#888"), dash="dot"),
-                ))
-        fig_nw.update_layout(
-            title="PIB observé et Nowcast par pays (niveaux)",
-            xaxis_title="Trimestre", yaxis_title="PIB",
-            template="plotly_white", hovermode="x unified",
-            legend=dict(orientation="h", yanchor="bottom", y=-0.3,
-                        xanchor="center", x=0.5),
-        )
-        st.plotly_chart(fig_nw, use_container_width=True)
-
-    with _nwtab2:
-        fig_ga_nw = go.Figure()
-        for code, pib_obs in _nw_pib.items():
-            if code not in pays_inclus:
-                continue
-            ga_obs = (pib_obs / pib_obs.shift(4) - 1) * 100
-            fig_ga_nw.add_trace(go.Scatter(
-                x=[str(p) for p in ga_obs.index],
-                y=ga_obs.values,
-                mode="lines+markers",
-                name=f"GA PIB obs. {COUNTRY_NAMES.get(code, code)}",
-                line=dict(color=_COUNTRY_COLORS.get(code, "#888"), dash="solid"),
-            ))
-            if _sel_model and code in _nw_results and _sel_model in _nw_results[code]:
-                fc = _nw_results[code][_sel_model]["forecast"]
-                pib_all = pd.concat([pib_obs, fc[fc.index > pib_obs.index[-1]]])
-                ga_fc = (pib_all / pib_all.shift(4) - 1) * 100
-                ga_fc_only = ga_fc[fc.index]
-                fig_ga_nw.add_trace(go.Scatter(
-                    x=[str(p) for p in ga_fc_only.index],
-                    y=ga_fc_only.values,
-                    mode="lines+markers",
-                    name=f"GA Nowcast {code} ({_sel_model})",
-                    line=dict(color=_COUNTRY_COLORS.get(code, "#888"), dash="dot"),
-                ))
-        fig_ga_nw.update_layout(
-            title="Taux de croissance annuel (GA) — PIB observé et Nowcast",
-            xaxis_title="Trimestre", yaxis_title="GA (%)",
-            template="plotly_white", hovermode="x unified",
-            legend=dict(orientation="h", yanchor="bottom", y=-0.3,
-                        xanchor="center", x=0.5),
-        )
-        st.plotly_chart(fig_ga_nw, use_container_width=True)
-else:
-    st.info(
-        "💡 Lancez le **Module 3 — Nowcast** pour afficher ici les PIB Nowcast "
-        "par pays et les agréger au niveau CEMAC."
-    )
+qa = q[qv & q["GA_Trim"].notna()]
+trims = qa["Trimestre"].tolist()
+tabs = st.tabs(["Contributions trimestrielles", "GA trimestriel des pays", "ICAE trimestriel",
+                "ICAE mensuel", "GA mensuel", "Contributions mensuelles", "Données"])
+with tabs[0]:
+    if qa.empty:
+        st.info("Le glissement annuel demande au moins cinq trimestres.")
+    else:
+        pp = r["premier_prevu"]
+        st.plotly_chart(chart_contributions(
+            trims, r["contrib_trim"].loc[qa.index], qa["GA_Trim"],
+            "Contributions des pays au GA de l'ICAE CEMAC", "GA de l'ICAE CEMAC (%)",
+            idx_prevu=trims.index(pp) if pp in trims else None, categorie=True),
+            width="stretch", key="m4_g1")
+        st.caption("La somme des contributions est égale au glissement annuel de l'agrégat.")
+        st.dataframe(r["contrib_trim"].loc[qa.index].rename(columns=nom_pays).assign(
+            **{"GA CEMAC (%)": qa["GA_Trim"]}).set_axis(trims).iloc[::-1], width="stretch",
+            column_config={"_index": "Trimestre"})
+with tabs[1]:
+    ga = (q[pays] / q[pays].shift(4) - 1) * 100
+    if not qa.empty:
+        st.plotly_chart(chart_ga_pays(trims, ga.loc[qa.index], qa["GA_Trim"],
+                                      "Glissement annuel des ICAE"), width="stretch", key="m4_g2")
+    st.dataframe(ga.loc[qa.index].rename(columns=nom_pays).assign(CEMAC=qa["GA_Trim"])
+                 .set_axis(trims).iloc[::-1], width="stretch",
+                 column_config={"_index": "Trimestre"})
+with tabs[2]:
+    vus = q[qv]
+    st.plotly_chart(chart_icae(vus["Trimestre"], {"ICAE CEMAC": vus["ICAE_CEMAC"],
+                                                  **{p: vus[p] for p in pays}},
+                               f"ICAE trimestriel (base 100 en {r['base_year']})", categorie=True),
+                    width="stretch", key="m4_g3")
+    if not q["complet"].iloc[-1]:
+        st.warning(f"{q['Trimestre'].iloc[-1]} est incomplet pour au moins un pays : valeur "
+                   "provisoire.")
+with tabs[3]:
+    st.plotly_chart(chart_icae(m.index[mv], {"ICAE CEMAC": m["ICAE_CEMAC"][mv],
+                                             **{p: m[p][mv] for p in pays}},
+                               f"ICAE mensuel (base 100 en {r['base_year']})"), width="stretch",
+                    key="m4_g4")
+with tabs[4]:
+    st.plotly_chart(chart_ga(m.index[mv], m["GA"][mv], "Glissement annuel de l'ICAE CEMAC"),
+                    width="stretch", key="m4_g5")
+with tabs[5]:
+    st.plotly_chart(chart_contributions(m.index[mv], r["contrib_mens"][mv], m["GA"][mv],
+                                        "Contributions des pays au GA mensuel",
+                                        "GA de l'ICAE CEMAC (%)"), width="stretch", key="m4_g6")
+with tabs[6]:
+    st.dataframe(m[mv][["ICAE_CEMAC", "GA", "GT", *pays]].rename(
+        columns={"ICAE_CEMAC": "ICAE CEMAC", "GA": "GA (%)", "GT": "GT (%)",
+                 **{p: nom_pays(p) for p in pays}}).set_axis(
+        m.index[mv].strftime("%Y-%m")).iloc[::-1], width="stretch",
+        column_config={"_index": "Mois"})
 
 # ── Export ────────────────────────────────────────────────────────────────
-st.header("7. Export")
-if st.button("📥 Exporter CEMAC", key="export_cemac"):
-    data = write_cemac_excel(
-        result_df, q_cemac,
-        st.session_state.get("cemac_computed_poids", POIDS_PIB),
-        template_path=CEMAC_TEMPLATE,
-    )
-    download_button(
-        data,
-        "ICAE_CEMAC_Consolide_OUT.xlsx",
-        "📥 Télécharger le fichier CEMAC",
-    )
+st.header("5. Export")
+modele = CEMAC_TEMPLATE.read_bytes() if CEMAC_TEMPLATE.is_file() else None
+telecharger("📥 Télécharger le classeur CEMAC", "ICAE_CEMAC_Consolide_OUT.xlsx",
+            lambda: ecrire_classeur_cemac(m, q, r["pib"], r["annee_pib"], r["base_year"],
+                                          r["sources"], modele), "m4", v)
+
+pib_nowcast()

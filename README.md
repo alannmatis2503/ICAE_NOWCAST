@@ -3,76 +3,85 @@ title: Suivi du secteur productif infra-annuel ICAE et PIB Nowcast
 emoji: 📊
 colorFrom: blue
 colorTo: indigo
-sdk: streamlit
-sdk_version: "1.41.0"
-app_file: app.py
+sdk: docker
+app_port: 7860
 pinned: false
 license: other
 ---
 
 # Suivi du secteur productif infra-annuel — ICAE et PIB Nowcast
 
-Application Streamlit développée pour la **Banque des États de l'Afrique Centrale (BEAC)** — DERSRI.
+Application de la **Banque des États de l'Afrique Centrale (BEAC)**, DERSRI. Elle calcule l'**Indice
+Composite des Activités Économiques (ICAE)** des pays de la CEMAC, prolonge les séries, estime le PIB
+trimestriel récent (nowcast) et prépare les notes Word.
 
-Elle calcule l'**Indice Composite d'Activité Économique (ICAE)** des pays de la CEMAC et estime le **PIB en temps réel** (Nowcasting).
+Application en ligne : https://huggingface.co/spaces/Born237/ICAE_NOWCAST
 
-## Modules
+## Installer et lancer (Windows, Python 3.12)
 
-| Module | Description |
-|--------|-------------|
-| **1 — Calcul ICAE** | Calcul de l'ICAE à partir de fichiers consolidés Excel |
-| **2 — Prévisions** | Prévision des variables composantes (ARIMA, ETS, moyennes mobiles, etc.) |
-| **3 — Nowcast** | Estimation en temps réel du PIB (Bridge, U-MIDAS, DFM, PC) |
-| **4 — Agrégation CEMAC** | Agrégation pondérée des ICAE et PIB Nowcast des 6 pays |
-| **5 — Rapports** | Génération automatisée de notes Word avec graphiques |
-| **Documentation** | Guide d'utilisation intégré |
-
-## Installation locale
-
-```bash
-# 1. Cloner le dépôt
-git clone https://github.com/alannmatis2503/ICAE_NOWCAST.git
+```powershell
+git clone -b streamlit-app https://github.com/alannmatis2503/ICAE_NOWCAST.git
 cd ICAE_NOWCAST
+```
 
-# 2. Accéder au dossier de l'application
-cd Livrable_Final/04_Application/ICAE_Streamlit
-
-# 3. Créer et activer un environnement virtuel (Windows)
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-# 4. Installer les dépendances
+```powershell
 pip install -r requirements.txt
-
-# 5. Lancer l'application
 streamlit run app.py
 ```
 
-L'application s'ouvre à l'adresse http://localhost:8501.
+Ensuite, un double-clic sur `Lancer_ICAE.bat` suffit. L'application s'ouvre à l'adresse
+http://localhost:8501.
 
-## Structure du projet
+À la première ouverture, créez le compte administrateur, puis les autres comptes dans **Gestion des
+accès**.
+
+ARIMA est facultatif : `pip install pmdarima`.
+
+## Réglages (variables d'environnement)
+
+| Variable | Rôle | Valeur par défaut |
+|---|---|---|
+| `ICAE_DOSSIER_CLASSEURS` | Dossier des classeurs pays et CEMAC | `01_Classeurs_ICAE`, cherché dans les dossiers parents |
+| `ICAE_FICHIER_COMPTES` | Fichier des comptes | `donnees_acces/comptes.json` |
+
+Le fichier des comptes contient des empreintes de mots de passe, jamais les mots de passe. Ne le publiez
+pas (il est exclu par `.gitignore`).
+
+## Mise en ligne (Hugging Face)
+
+Le `Dockerfile` sert à Hugging Face. Dans *Settings → Variables and secrets* du Space, ajoutez en
+**secret** :
+
+| Secret | Rôle |
+|---|---|
+| `ICAE_ADMIN_MOT_DE_PASSE` | Obligatoire. Mot de passe du compte `admin`, au moins 8 caractères |
+| `ICAE_COMPTES` | Facultatif. Autres comptes : texte à copier depuis la page *Gestion des accès* |
+
+Sans le premier, personne ne peut se connecter. Sans le second, les autres comptes sont effacés à chaque
+redémarrage. Les fichiers importés passent par les serveurs de Hugging Face : n'y chargez pas de données
+non publiées sans l'accord de la BEAC.
+
+## Organisation
 
 ```
-app.py              # Point d'entrée Streamlit
-config.py           # Configuration (chemins, constantes, couleurs)
-requirements.txt    # Dépendances Python
-assets/             # Logo et images
-core/               # Moteurs de calcul (ICAE, prévisions, nowcast)
-io_utils/           # Lecture/écriture Excel et Word
-pages/              # Modules de l'application (0 à 5)
-ui/                 # Composants graphiques et styles
-tests/              # Tests unitaires
+app.py        Connexion et navigation
+config.py     Chemins, pays, secteurs, poids, couleurs
+core/         Calculs : ICAE, trimestres, CEMAC, prévisions, désagrégation, nowcast, rédaction, accès
+io_utils/     Lecture des classeurs, exports Excel en formules, notes Word
+ui/           État partagé entre modules, graphiques, connexion
+pages/        Une page par module
+tests/        Tests automatiques
+Dockerfile    Mise en ligne sur Hugging Face
 ```
 
-## Technologies
+## Tester
 
-- **Python 3.12** / **Streamlit** — Interface web interactive
-- **Plotly** — Graphiques interactifs
-- **openpyxl** / **xlsxwriter** — Manipulation Excel
-- **python-docx** — Génération de rapports Word
-- **statsmodels** / **pmdarima** — Modèles de séries temporelles
-- **scikit-learn** — Machine learning (nowcast)
+```powershell
+pip install pytest
+python -m pytest tests
+```
 
-## Licence
+Les tests comparent l'ICAE des pays et de la CEMAC aux classeurs de référence. À relancer après chaque
+modification du code.
 
 Usage interne BEAC. Tous droits réservés.

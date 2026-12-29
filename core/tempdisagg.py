@@ -2,9 +2,10 @@
 Désagrégation temporelle : annuel → trimestriel ou mensuel.
 
 Méthodes :
-  1. Chow-Lin (maximum log-likelihood) avec indicateur HF comme régresseur
-  2. Fallback : Denton-Cholette (sans régresseur)
-  3. Recalage : sum(sous-périodes) = valeur annuelle
+  1. Chow-Lin (maximum de vraisemblance) avec indicateurs haute fréquence
+  2. Fernandez / Ecotrim avec indicateurs haute fréquence
+  3. Denton-Cholette (sans indicateur) et répartition uniforme
+Dans tous les cas, les sous-périodes somment exactement à la valeur annuelle.
 """
 import numpy as np
 import pandas as pd
@@ -35,26 +36,25 @@ def _ar1_vcov(n: int, rho: float) -> np.ndarray:
     return rho ** np.abs(idx[:, None] - idx[None, :])
 
 
+def _gls(y_a, X_a, Sigma_a):
+    """MCG : retourne (beta, résidus, forme quadratique u'Σ⁻¹u, log|Σ|)."""
+    L, low = cho_factor(Sigma_a)
+    beta = np.linalg.solve(X_a.T @ cho_solve((L, low), X_a),
+                           X_a.T @ cho_solve((L, low), y_a))
+    u = y_a - X_a @ beta
+    return beta, u, float(u @ cho_solve((L, low), u)), 2 * np.sum(np.log(np.diag(L)))
+
+
 def _chow_lin_objective(rho: float, y_a: np.ndarray, X_hf: np.ndarray,
                         C: np.ndarray) -> float:
-    """Negative log-likelihood concentrée pour Chow-Lin."""
-    n_q = X_hf.shape[0]
-    if abs(rho) >= 0.999:
-        return 1e15
-    Sigma_q = _ar1_vcov(n_q, rho)
-    Sigma_a = C @ Sigma_q @ C.T
+    """Opposé de la log-vraisemblance concentrée (variance éliminée)."""
     try:
-        L, low = cho_factor(Sigma_a)
-        X_a = C @ X_hf
-        beta = np.linalg.lstsq(X_a, y_a, rcond=None)[0]
-        u_a = y_a - X_a @ beta
-        val = cho_solve((L, low), u_a)
-        n_a = len(y_a)
-        log_det = 2 * np.sum(np.log(np.diag(L)))
-        nll = 0.5 * (n_a * np.log(2 * np.pi) + log_det + u_a @ val)
-        return nll
-    except Exception:
+        Sigma_a = C @ _ar1_vcov(X_hf.shape[0], rho) @ C.T
+        _, _, quad, log_det = _gls(y_a, C @ X_hf, Sigma_a)
+    except np.linalg.LinAlgError:
         return 1e15
+    n_a = len(y_a)
+    return 0.5 * (n_a * np.log(max(quad, 1e-300) / n_a) + log_det)
 
 
 def chow_lin(y_a: np.ndarray, X_hf: np.ndarray, s: int = 4) -> np.ndarray:
@@ -72,65 +72,37 @@ def chow_lin(y_a: np.ndarray, X_hf: np.ndarray, s: int = 4) -> np.ndarray:
     n_hf = X_hf.shape[0]
     C = _build_C(n_hf, n_a, s)
 
-    # Bounds élargis à [-0.99, 0.99] pour autoriser rho négatif (cf. R tempdisagg)
+    # rho limité à [0 ; 0,99] : un rho négatif crée des trimestres en dents de scie
     res = minimize_scalar(
-        _chow_lin_objective, bounds=(-0.99, 0.99), method="bounded",
+        _chow_lin_objective, bounds=(0.0, 0.99), method="bounded",
         args=(y_a, X_hf, C),
     )
-    rho_opt = res.x
-
-    Sigma_q = _ar1_vcov(n_hf, rho_opt)
+    Sigma_q = _ar1_vcov(n_hf, res.x)
     Sigma_a = C @ Sigma_q @ C.T
-    Sigma_a_inv = np.linalg.inv(Sigma_a)
-
-    X_a = C @ X_hf
-    beta = np.linalg.lstsq(X_a, y_a, rcond=None)[0]
-
-    y_hf_prelim = X_hf @ beta
-    u_a = y_a - C @ y_hf_prelim
-
-    y_hf = y_hf_prelim + Sigma_q @ C.T @ Sigma_a_inv @ u_a
-    return y_hf
+    beta, u_a, _, _ = _gls(y_a, C @ X_hf, Sigma_a)
+    return X_hf @ beta + Sigma_q @ C.T @ np.linalg.solve(Sigma_a, u_a)
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# Denton-Cholette (sans régresseur — fallback)
+# Denton-Cholette (sans indicateur)
 # ────────────────────────────────────────────────────────────────────────────
 def denton_cholette(y_a: np.ndarray, n_sub: int, s: int = 4) -> np.ndarray:
     """
-    Denton-Cholette additif (sans indicateur).
+    Denton-Cholette additif sans indicateur.
 
-    Minimise les variations premières des résidus sous la contrainte
-    d'agrégation temporelle (cf. Denton 1971, Cholette & Dagum 1994).
-
-    Formulation GLS :
-        y = p + Σ C^T (C Σ C^T)^{-1} (y_a − C p)
-    où  Σ = pinv(D^T D),  D = matrice de différences premières,
-        p = distribution préliminaire uniforme (y_a[i] / s par an).
+    Minimise Σ (y_t - y_{t-1})² sous la contrainte que les sous-périodes de
+    chaque année somment à la valeur annuelle (résolution exacte du système
+    de Lagrange).
     """
     n_a = len(y_a)
     C = _build_C(n_sub, n_a, s)
-
-    # Distribution préliminaire uniforme
-    p = np.zeros(n_sub)
-    for i in range(n_a):
-        p[i * s: (i + 1) * s] = y_a[i] / s
-
-    # Matrice de lissage (pseudo-inverse de D'D — rang déficient en 0)
     D = _diff_matrix(n_sub)
-    DtD = D.T @ D
-    Sigma = np.linalg.pinv(DtD)
-
-    # Correction GLS
-    C_Sigma = C @ Sigma
-    M = C_Sigma @ C.T + 1e-10 * np.eye(n_a)
-    residual = y_a - C @ p
-    correction = Sigma @ C.T @ np.linalg.solve(M, residual)
-    return p + correction
+    K = np.block([[D.T @ D, C.T], [C, np.zeros((n_a, n_a))]])
+    return np.linalg.solve(K, np.concatenate([np.zeros(n_sub), y_a]))[:n_sub]
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# Ecotrim / Fernandez (sans régresseur ou avec)
+# Ecotrim / Fernandez
 # ────────────────────────────────────────────────────────────────────────────
 def _diff_matrix(n: int) -> np.ndarray:
     """Matrice de différences premières D (n-1 × n)."""
@@ -144,36 +116,45 @@ def _diff_matrix(n: int) -> np.ndarray:
 def fernandez(y_a: np.ndarray, X_hf: np.ndarray | None = None,
               s: int = 4) -> np.ndarray:
     """
-    Méthode de Fernandez (1981) — variante GLS sans estimation de rho.
-    Utilisée dans Ecotrim. Minimise les différences premières des résidus
-    sous la contrainte d'agrégation temporelle.
+    Méthode de Fernandez (1981), utilisée dans Ecotrim : résidus en marche
+    aléatoire. Sans indicateur, elle équivaut à Denton-Cholette.
     """
     n_a = len(y_a)
     n_hf = n_a * s
+    if X_hf is None:
+        return denton_cholette(y_a, n_hf, s)
     C = _build_C(n_hf, n_a, s)
-    D = _diff_matrix(n_hf)
-    # Sigma = (D'D)^{-1}  (matrice de lissage)
-    DtD = D.T @ D
-    DtD_inv = np.linalg.inv(DtD + 1e-8 * np.eye(n_hf))
-
-    if X_hf is not None and X_hf.shape[0] >= n_hf:
-        X = X_hf[:n_hf]
-        X_a = C @ X
-        beta = np.linalg.lstsq(X_a, y_a, rcond=None)[0]
-        p_hf = X @ beta
-    else:
-        p_hf = np.zeros(n_hf)
-
-    u_a = y_a - C @ p_hf
-    Sigma_a = C @ DtD_inv @ C.T
-    Sigma_a_inv = np.linalg.inv(Sigma_a + 1e-8 * np.eye(n_a))
-    y_hf = p_hf + DtD_inv @ C.T @ Sigma_a_inv @ u_a
-    return y_hf
+    marche = np.tril(np.ones((n_hf, n_hf)))
+    Sigma = marche @ marche.T
+    Sigma_a = C @ Sigma @ C.T
+    beta, u_a, _, _ = _gls(y_a, C @ X_hf, Sigma_a)
+    return X_hf @ beta + Sigma @ C.T @ np.linalg.solve(Sigma_a, u_a)
 
 
 # ────────────────────────────────────────────────────────────────────────────
 # Pipeline complet
 # ────────────────────────────────────────────────────────────────────────────
+NOMS_METHODES = {
+    "chow-lin": "Chow-Lin", "ecotrim": "Ecotrim (Fernandez)",
+    "denton": "Denton-Cholette", "uniforme": "Répartition uniforme (÷ {s})",
+}
+MIN_ANNEES_INDICATEUR = 5
+
+
+def _indicateur_synthetique(hf: pd.DataFrame, periodes: pd.PeriodIndex):
+    """Constante + première composante principale des indicateurs, sur `periodes`."""
+    from sklearn.decomposition import PCA
+    from sklearn.preprocessing import StandardScaler
+    X = hf.reindex(periodes).apply(pd.to_numeric, errors="coerce")
+    X = X.loc[:, X.notna().mean() >= 0.8]
+    X = X.interpolate(limit_direction="both")
+    X = X.loc[:, X.std() > 0]
+    if X.shape[1] == 0:
+        return None
+    pc1 = PCA(n_components=1).fit_transform(StandardScaler().fit_transform(X)).ravel()
+    return np.column_stack([np.ones(len(periodes)), pc1])
+
+
 def disaggregate_annual(
     y_annual: pd.Series,
     target_freq: str = "Trimestrielle",
@@ -183,85 +164,68 @@ def disaggregate_annual(
     """
     Désagrège une série annuelle vers la fréquence cible.
 
-    Parameters
-    ----------
-    y_annual : Series indexée par année (int ou convertible)
+    y_annual : série indexée par année
     target_freq : "Trimestrielle" ou "Mensuelle"
-    hf_indicator : DataFrame d'indicateurs HF (optionnel)
-    method : "chow-lin", "denton", "ecotrim", ou None (auto)
+    hf_indicator : indicateurs à la fréquence cible, **indexés par période**.
+        Ils sont rapprochés de la série annuelle par date. Les années non
+        couvertes en entier par les indicateurs sont traitées par Denton-Cholette.
+    method : "chow-lin", "ecotrim", "denton", "uniforme" ou None (automatique)
 
-    Returns
-    -------
-    Series indexée par PeriodIndex (Q ou M)
+    Retourne une série indexée par période. Ses attributs disent ce qui a
+    réellement été fait : attrs["methode"], attrs["remplacee"], attrs["note"].
     """
     s = _FREQ_S.get(target_freq, 4)
-    freq_code = "Q" if s == 4 else "M"
-
-    years = sorted(y_annual.dropna().index.astype(int))
-    n_a = len(years)
-    n_hf = n_a * s
-    y_a = y_annual.loc[years].values.astype(float)
-
-    # Préparer indicateur HF si disponible
-    X_hf_matrix = None
-    if hf_indicator is not None and hf_indicator.shape[1] > 0:
-        from sklearn.decomposition import PCA
-        from sklearn.preprocessing import StandardScaler
-
-        hf = hf_indicator.dropna(how="all", axis=1)
-        hf = hf.loc[:, hf.std() > 0]
-
-        if hf.shape[1] > 0 and hf.dropna().shape[0] >= n_hf:
-            hf_filled = hf.iloc[:n_hf].fillna(hf.mean())
-            scaler = StandardScaler()
-            X_scaled = scaler.fit_transform(hf_filled)
-            pca = PCA(n_components=1)
-            pc1 = pca.fit_transform(X_scaled).flatten()
-            X_hf_matrix = np.column_stack([np.ones(n_hf), pc1])
-
-    # Déterminer la méthode
-    if method is None:
-        method = "chow-lin" if X_hf_matrix is not None else "denton"
-
-    y_hf = None
-    if method == "chow-lin" and X_hf_matrix is not None:
-        try:
-            y_hf = chow_lin(y_a, X_hf_matrix, s=s)
-        except Exception:
-            pass
-    elif method == "ecotrim":
-        try:
-            y_hf = fernandez(y_a, X_hf_matrix, s=s)
-        except Exception:
-            pass
-
-    if y_hf is None:
-        y_hf = denton_cholette(y_a, n_hf, s=s)
-
-    y_hf = _recalibrate(y_hf, y_a, n_a, s=s)
+    freq = "Q" if s == 4 else "M"
+    y = pd.Series(pd.to_numeric(y_annual, errors="coerce").values,
+                  index=[int(a) for a in y_annual.index]).dropna().sort_index()
+    if len(y) < 2:
+        raise ValueError("Il faut au moins deux années pour désagréger une série.")
+    if not np.array_equal(y.index, np.arange(y.index[0], y.index[-1] + 1)):
+        raise ValueError("La série annuelle comporte des années manquantes ou en double.")
     idx = pd.period_range(
-        start=f"{years[0]}Q1" if s == 4 else f"{years[0]}-01",
-        periods=n_hf, freq=freq_code,
-    )
-    return pd.Series(y_hf, index=idx, name="disagg")
+        pd.Period(year=y.index[0], month=1, freq="M").asfreq(freq),
+        periods=len(y) * s, freq=freq)
+    demande = method or ("chow-lin" if hf_indicator is not None else "denton")
+    note = ""
+
+    if demande == "uniforme":
+        valeurs, utilisee = np.repeat(y.values / s, s), "uniforme"
+    else:
+        valeurs, utilisee = denton_cholette(y.values.astype(float), len(idx), s), "denton"
+        if demande in ("chow-lin", "ecotrim"):
+            if hf_indicator is None or hf_indicator.empty:
+                note = "aucun indicateur fourni"
+            else:
+                valeurs, utilisee, note = _avec_indicateur(
+                    y, idx, valeurs, hf_indicator, demande, s, freq)
+
+    out = pd.Series(valeurs, index=idx, name="disagg")
+    out.attrs["methode"] = NOMS_METHODES[utilisee].format(s=s)
+    out.attrs["remplacee"] = utilisee != demande
+    out.attrs["note"] = note
+    return out
 
 
-# Alias rétrocompatible
-def disaggregate_annual_to_quarterly(
-    pib_annual: pd.Series,
-    hf_quarterly: pd.DataFrame = None,
-    method: str | None = None,
-) -> pd.Series:
-    return disaggregate_annual(pib_annual, "Trimestrielle", hf_quarterly,
-                               method=method)
-
-
-def _recalibrate(y_hf: np.ndarray, y_a: np.ndarray, n_a: int,
-                 s: int = 4) -> np.ndarray:
-    """Recalage : sum(sous-périodes) = valeur annuelle pour chaque année."""
-    y_hf = y_hf.copy()
-    for i in range(n_a):
-        total = y_hf[i * s: i * s + s].sum()
-        if abs(total) > 1e-10:
-            y_hf[i * s: i * s + s] *= y_a[i] / total
-    return y_hf
+def _avec_indicateur(y, idx, valeurs, hf_indicator, demande, s, freq):
+    """Applique Chow-Lin / Fernandez aux années couvertes par les indicateurs."""
+    hf = hf_indicator.copy()
+    hf.index = pd.PeriodIndex(hf.index, freq=freq)
+    hf = hf[~hf.index.duplicated(keep="last")].dropna(how="all")
+    n_par_an = pd.Series(1, index=hf.index.year).groupby(level=0).sum()
+    couvertes = [a for a in y.index if n_par_an.get(a, 0) == s]
+    X = None
+    if len(couvertes) >= MIN_ANNEES_INDICATEUR and np.array_equal(
+            couvertes, np.arange(couvertes[0], couvertes[-1] + 1)):
+        masque = np.isin(idx.year, couvertes)
+        X = _indicateur_synthetique(hf, idx[masque])
+    if X is None:
+        return valeurs, "denton", (
+            f"indicateurs complets sur {len(couvertes)} année(s) commune(s), "
+            f"{MIN_ANNEES_INDICATEUR} années consécutives requises")
+    valeurs = valeurs.copy()
+    fn = chow_lin if demande == "chow-lin" else fernandez
+    valeurs[masque] = fn(y.loc[couvertes].values.astype(float), X, s=s)
+    reste = [str(a) for a in y.index if a not in couvertes]
+    note = (f"indicateurs utilisés pour {couvertes[0]}–{couvertes[-1]} ; "
+            f"Denton-Cholette pour {', '.join(reste)}") if reste else ""
+    return valeurs, demande, note

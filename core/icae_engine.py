@@ -28,7 +28,8 @@ def fixed_sigma(tcs_df: pd.DataFrame, base_rows: range) -> pd.Series:
     """σ_j = STDEV(TCS_j sur l'année de base). Retourne un σ par variable."""
     subset = tcs_df.iloc[base_rows]
     sigma = subset.std(ddof=1)
-    return sigma.clip(lower=SIGMA_FLOOR)
+    # Écart-type nul ou non calculable : poids nul, comme IFERROR(1/STDEV(..),0)
+    return sigma.where(sigma > SIGMA_FLOOR)
 
 
 def rolling_sigma(tcs_df: pd.DataFrame, window: int = 12,
@@ -36,7 +37,7 @@ def rolling_sigma(tcs_df: pd.DataFrame, window: int = 12,
     """σ_{j,t} = rolling std sur les `window` mois précédents (excluant t)."""
     shifted = tcs_df.shift(1)
     sigma = shifted.rolling(window=window, min_periods=min_obs).std(ddof=1)
-    return sigma.clip(lower=SIGMA_FLOOR)
+    return sigma.where(sigma > SIGMA_FLOOR)
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -45,7 +46,7 @@ def rolling_sigma(tcs_df: pd.DataFrame, window: int = 12,
 def calc_weights_fixed(tcs_df: pd.DataFrame, sigma: pd.Series,
                        priors: pd.Series) -> dict:
     """Mode écart-type fixe : pondérations constantes dans le temps."""
-    omega = 1.0 / sigma                             # ω_j = 1/σ_j
+    omega = (1.0 / sigma).fillna(0.0)                # ω_j = 1/σ_j
     a = omega / omega.sum()                          # a_j normalisé
     ab = a * priors                                  # a×b
     pond_finale = ab / ab.sum()                      # pondération finale
@@ -114,8 +115,30 @@ def normalize_base100(I: pd.Series, dates: pd.Series,
 # ────────────────────────────────────────────────────────────────────────────
 # 6. Pipeline complet
 # ────────────────────────────────────────────────────────────────────────────
+def priors_effectifs(codification: pd.DataFrame) -> pd.Series:
+    """PRIOR par code, mis à 0 pour les variables au statut « Inactif »."""
+    priors = pd.to_numeric(
+        pd.Series(codification["PRIOR"].values, index=codification["Code"].values),
+        errors="coerce").fillna(0.0).astype(float)
+    if "Statut" in codification.columns:
+        inactif = (codification["Statut"].fillna("Actif").astype(str)
+                   .str.strip().str.lower().str.startswith("inact"))
+        priors[inactif.values] = 0.0
+    return priors
+
+
+def points_contribution(m: pd.DataFrame, icae: pd.Series) -> pd.DataFrame:
+    """Contribution de chaque variable à la variation mensuelle de l'ICAE, en points.
+
+    L'indice récursif I_t = I_{t-1}(200+S)/(200-S) vérifie exactement
+        I_t - I_{t-1} = S_t × (I_t + I_{t-1}) / 200,   S_t = Σ_j m_{j,t}
+    d'où une part m_{j,t} × (I_t + I_{t-1}) / 200 pour chaque variable, sans résidu.
+    """
+    return m.fillna(0.0).mul((icae + icae.shift(1)) / SYM_FACTOR, axis=0)
+
+
 def run_icae_pipeline(donnees: pd.DataFrame, priors: pd.Series,
-                      base_year: int, base_rows: range,
+                      base_year: int, base_rows: range = None,
                       sigma_mode: str = "fixed",
                       rolling_window: int = 12) -> dict:
     """
@@ -126,8 +149,9 @@ def run_icae_pipeline(donnees: pd.DataFrame, priors: pd.Series,
     donnees : DataFrame avec colonne 'Date' + colonnes variables
     priors : Series indexée par code variable (scores PRIOR médians)
     base_year : année de base (ex: 2023)
-    base_rows : range des lignes dans le TCS correspondant à l'année de base
-    sigma_mode : "fixed" ou "rolling"
+    base_rows : lignes de l'année de base (déduites des dates si None)
+    sigma_mode : "fixed" (1/σ de l'année de base), "rolling" (σ glissant)
+                 ou "uniform" (1/σ = 1 : poids = PRIOR, cas de la Guinée Équatoriale)
     rolling_window : fenêtre si mode rolling
 
     Returns
@@ -135,6 +159,14 @@ def run_icae_pipeline(donnees: pd.DataFrame, priors: pd.Series,
     dict avec toutes les étapes intermédiaires et le résultat final
     """
     dates = pd.to_datetime(donnees["Date"])
+    if base_rows is None:
+        positions = np.flatnonzero((dates.dt.year == base_year).values)
+        if len(positions) < 3:
+            raise ValueError(
+                f"L'année de base {base_year} n'est pas couverte par les données "
+                f"({dates.min():%Y-%m} à {dates.max():%Y-%m})."
+            )
+        base_rows = range(positions[0], positions[-1] + 1)
     data_cols = [c for c in donnees.columns if c != "Date"]
     df = donnees[data_cols].astype(float)
 
@@ -142,6 +174,9 @@ def run_icae_pipeline(donnees: pd.DataFrame, priors: pd.Series,
     priors_aligned = priors.reindex(data_cols).fillna(0)
     active_mask = priors_aligned > 0
     active_cols = priors_aligned[active_mask].index.tolist()
+    if not active_cols:
+        raise ValueError("Aucune variable active : tous les PRIOR sont nuls ou les "
+                         "variables sont au statut « Inactif ».")
 
     # Étape 2 : TCS
     tcs = calc_sym_growth_df(df)
@@ -151,26 +186,34 @@ def run_icae_pipeline(donnees: pd.DataFrame, priors: pd.Series,
     priors_active = priors_aligned[active_cols]
 
     # Étape 3 : Pondérations
-    if sigma_mode == "fixed":
-        sigma = fixed_sigma(tcs_active, base_rows)
+    if sigma_mode in ("fixed", "uniform"):
+        sigma = (fixed_sigma(tcs_active, base_rows) if sigma_mode == "fixed"
+                 else pd.Series(1.0, index=active_cols))
         weights = calc_weights_fixed(tcs_active, sigma, priors_active)
     else:
         sigma_df = rolling_sigma(tcs_active, window=rolling_window)
         weights = calc_weights_rolling(tcs_active, sigma_df, priors_active)
 
-    sum_m = weights["sum_m"]
-
-    # Trouver la première valeur non-NaN de sum_m pour démarrer
-    first_valid = sum_m.first_valid_index()
-    if first_valid is None:
-        raise ValueError("Aucune valeur valide dans le signal composite")
-    start_pos = sum_m.index.get_loc(first_valid)
+    # L'indice démarre le mois qui précède le premier signal et s'arrête au dernier
+    # mois renseigné (au-delà, il est vide et non constant)
+    renseigne = np.flatnonzero(weights["m"].notna().any(axis=1).values)
+    if len(renseigne) == 0:
+        raise ValueError("Les variables actives ne contiennent aucune donnée exploitable.")
+    start_pos, n_utile = max(int(renseigne[0]) - 1, 0), int(renseigne[-1]) + 1
+    sum_m = weights["sum_m"].copy()
+    sum_m.iloc[:start_pos + 1] = np.nan
+    sum_m.iloc[n_utile:] = np.nan
 
     # Étape 4 : Indice récursif
     I = calc_I_recursive(sum_m, I0=I_INIT, start_idx=start_pos)
 
     # Étape 5 : Normalisation
-    icae = normalize_base100(I, dates, base_year)
+    # Le premier mois ne fait qu'amorcer l'indice : il n'a pas de taux de croissance
+    # et n'est pas publié (comme dans les classeurs de référence).
+    I_publie = I.copy()
+    I_publie.iloc[start_pos] = np.nan
+    icae = normalize_base100(I_publie, dates, base_year)
+    points = points_contribution(weights["m"], icae.fillna(I * (icae / I).median()))
 
     # GA mensuel
     ga_monthly = (icae / icae.shift(12) - 1) * 100
@@ -181,11 +224,46 @@ def run_icae_pipeline(donnees: pd.DataFrame, priors: pd.Series,
         "tcs_active": tcs_active,
         "weights": weights,
         "sum_m": sum_m,
-        "indice": I,
+        "indice": I_publie,
         "icae": icae,
         "ga_monthly": ga_monthly,
         "active_cols": active_cols,
         "priors": priors_active,
         "pond_finale": weights["pond_finale"],
         "base_year": base_year,
+        "base_rows": base_rows,
+        "sigma_mode": sigma_mode,
+        "rolling_window": rolling_window,
+        "sigma": sigma if sigma_mode != "rolling" else None,
+        "n_utile": n_utile,
+        "points": points,
     }
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# 7. Calcul complet d'un pays (utilisé par les Modules 1, 2 et 4)
+# ────────────────────────────────────────────────────────────────────────────
+def calculer_pays(donnees: pd.DataFrame, codification: pd.DataFrame | None,
+                  base_year: int, sigma_mode: str = "fixed",
+                  rolling_window: int = 12) -> dict:
+    """ICAE mensuel, trimestriel et contributions, avec les mêmes règles partout.
+
+    Retourne {results, quarterly, contrib_trim}.
+    """
+    from core.quarterly import (
+        quarterly_mean, calc_ga_trim, calc_gt_trim, contributions_ga_trim)
+
+    if codification is not None and {"Code", "PRIOR"} <= set(codification.columns):
+        priors = priors_effectifs(codification)
+    else:
+        cols = [c for c in donnees.columns if c != "Date"]
+        priors = pd.Series(1.0, index=cols)
+        codification = pd.DataFrame({"Code": cols, "Secteur": "Autre", "PRIOR": 1.0})
+    results = run_icae_pipeline(donnees, priors, base_year, sigma_mode=sigma_mode,
+                                rolling_window=rolling_window)
+    q = quarterly_mean(results["icae"], results["dates"])
+    q["GA_Trim"] = calc_ga_trim(q["icae_trim"])
+    q["GT_Trim"] = calc_gt_trim(q["icae_trim"])
+    contrib = contributions_ga_trim(results["points"], codification,
+                                    results["dates"], q)
+    return {"results": results, "quarterly": q, "contrib_trim": contrib}

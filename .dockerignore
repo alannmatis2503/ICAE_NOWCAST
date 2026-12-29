@@ -1,0 +1,6 @@
+.git
+tests
+*.bat
+.venv
+__pycache__
+donnees_acces

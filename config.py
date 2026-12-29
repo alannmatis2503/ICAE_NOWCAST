@@ -1,16 +1,26 @@
 """Configuration globale de l'application ICAE Streamlit."""
 import os
+import unicodedata
 from pathlib import Path
 
 # ── Chemins ────────────────────────────────────────────────────────────────
 APP_DIR = Path(__file__).resolve().parent
-WORKSPACE = APP_DIR.parent.parent          # .../Mars 2026/
-LIVRABLES = WORKSPACE / "Livrables"
-CONSOLIDES = LIVRABLES / "01_ICAE_Consolides_Corriges"
-CONSOLIDES_FC = LIVRABLES / "01_ICAE_Consolides_Corriges_with_forecast_by_series"
-PREVISIONS = LIVRABLES / "02_Previsions_Q1_2026"
-LIVRABLE_FINAL = WORKSPACE / "Livrable_Final" / "01_Classeurs_ICAE"
-CEMAC_TEMPLATE = LIVRABLE_FINAL / "ICAE_CEMAC_Consolide.xlsx"
+
+
+def _trouver_dossier(*candidats) -> Path:
+    """Premier dossier existant, en remontant depuis l'application."""
+    for parent in APP_DIR.parents:
+        for rel in candidats:
+            if (parent / rel).is_dir():
+                return parent / rel
+    return APP_DIR / "donnees"          # absent : l'application propose le chargement
+
+
+# Classeurs pays et CEMAC. Peut être imposé par la variable ICAE_DOSSIER_CLASSEURS.
+CONSOLIDES = Path(os.environ.get("ICAE_DOSSIER_CLASSEURS") or _trouver_dossier(
+    "01_Classeurs_ICAE", "Livrable_Final/01_Classeurs_ICAE",
+    "Livrables/01_ICAE_Consolides_Corriges"))
+CEMAC_TEMPLATE = CONSOLIDES / "ICAE_CEMAC_Consolide.xlsx"
 ASSETS = APP_DIR / "assets"
 LOGO_PATH = ASSETS / "logo_beac.jpg"
 
@@ -18,15 +28,72 @@ LOGO_PATH = ASSETS / "logo_beac.jpg"
 COUNTRY_CODES = ["CMR", "RCA", "CNG", "GAB", "GNQ", "TCD"]
 COUNTRY_NAMES = {
     "CMR": "Cameroun",
-    "RCA": "RCA",
+    "RCA": "République centrafricaine",
     "CNG": "Congo",
     "GAB": "Gabon",
-    "GNQ": "Guinée Équatoriale",
+    "GNQ": "Guinée équatoriale",
     "TCD": "Tchad",
 }
 
-# Poids PIB de référence (milliards FCFA) — source : ICAE_CEMAC_Consolide.xlsx
-# Année de base des poids : 2014
+_DU = {"CMR": "du Cameroun", "RCA": "de la République centrafricaine", "CNG": "du Congo",
+       "GAB": "du Gabon", "GNQ": "de la Guinée équatoriale", "TCD": "du Tchad",
+       "CEMAC": "de la CEMAC"}
+_AU = {"CMR": "au Cameroun", "RCA": "en République centrafricaine", "CNG": "au Congo",
+       "GAB": "au Gabon", "GNQ": "en Guinée équatoriale", "TCD": "au Tchad",
+       "CEMAC": "dans la CEMAC"}
+
+
+_LE = {"CMR": "le Cameroun", "RCA": "la République centrafricaine", "CNG": "le Congo",
+       "GAB": "le Gabon", "GNQ": "la Guinée équatoriale", "TCD": "le Tchad"}
+
+
+def le_pays(code: str) -> str | None:
+    """« le Cameroun » ; None si ce n'est pas un code pays."""
+    return _LE.get(code)
+
+
+def nom_pays(code: str) -> str:
+    return "CEMAC" if code == "CEMAC" else COUNTRY_NAMES.get(code, code)
+
+
+def etiquette_pays(code: str) -> str:
+    """« CMR — Cameroun »"""
+    return "CEMAC" if code == "CEMAC" else f"{code} — {nom_pays(code)}"
+
+
+def du_pays(code: str) -> str:
+    """« du Cameroun », « de la Guinée équatoriale »…"""
+    return _DU.get(code, f"de {code}")
+
+
+def au_pays(code: str) -> str:
+    """« au Cameroun », « en Guinée équatoriale »…"""
+    return _AU.get(code, f"pour {code}")
+
+
+# ── Secteurs ──────────────────────────────────────────────────────────────
+# Les classeurs écrivent les secteurs sans accents : clé sans accents → libellé
+_SECTEURS = {
+    "produits de base": "Produits de base",
+    "demande privee": "Demande privée",
+    "secteur public": "Secteur public",
+    "financement du secteur prive": "Financement du secteur privé",
+}
+
+
+def cle_secteur(nom: str) -> str:
+    """Nom en minuscules et sans accents, pour les comparaisons."""
+    t = unicodedata.normalize("NFKD", str(nom)).encode("ascii", "ignore").decode()
+    return " ".join(t.lower().split())
+
+
+def libelle_secteur(nom: str) -> str:
+    return _SECTEURS.get(cle_secteur(nom), str(nom))
+
+
+# Année de base par défaut de l'agrégat CEMAC
+ANNEE_BASE_CEMAC = 2023
+
 PIB_REF_YEAR = "2019"
 # Poids PIB de référence (milliards FCFA) — source : ICAE_CEMAC_Consolide.xlsx
 # Volumes chaînés de 2019
@@ -41,13 +108,6 @@ PIB_2014 = {
 PIB_TOTAL = sum(PIB_2014.values())
 POIDS_PIB = {k: v / PIB_TOTAL for k, v in PIB_2014.items()}
 
-# ── Feuilles attendues ────────────────────────────────────────────────────
-SHEETS_PAYS = [
-    "Consignes", "Codification", "Donnees_calcul",
-    "CALCUL_ICAE", "Contrib", "Resultats_Trim",
-]
-SHEETS_CEMAC = ["Poids_PIB", "ICAE_Pays", "ICAE_Trimestriel", "Consignes"]
-
 # ── Constantes de calcul ──────────────────────────────────────────────────
 SYM_FACTOR = 200          # C = 200*(X-X_1)/(X+X_1)
 I_INIT = 100              # valeur initiale de l'indice récursif
@@ -56,17 +116,21 @@ SIGMA_FLOOR = 1e-6        # plancher écart-type
 SUM_M_CAP = 199.999       # cap sur sum_m pour éviter explosions
 
 # ── Couleurs ──────────────────────────────────────────────────────────────
+# Palette contrôlée pour le daltonisme ; une couleur = toujours la même entité
+COULEURS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"]
+COULEUR_AUTRE = "#6a4ce2"
+ENCRE = "#191919"          # valeurs observées et totaux
+COULEURS_SECTEURS = dict(zip(_SECTEURS, COULEURS))
+COULEURS_PAYS = dict(zip(COUNTRY_CODES, COULEURS))
+COULEURS_MODELES = dict(zip(["Bridge", "U-MIDAS", "PC", "DFM"], COULEURS))
 COLOR_HIST = "#1F4E79"     # bleu foncé – données historiques
 COLOR_HIST_BG = "#DCE6F1"  # bleu clair – fond historique
 COLOR_FCST = "#E26B0A"     # orange foncé – prévisions
 COLOR_FCST_BG = "#FDE9D9"  # orange clair – fond prévisions
 
-# ── Méthodes de prévision ─────────────────────────────────────────────────
-FORECAST_METHODS = ["MM3", "MM6", "MM12", "NS", "CS", "TL", "ARIMA", "ETS"]
-NAIVE_METHODS = ["MM3", "MM6", "MM12", "NS", "CS", "TL"]
-
 # ── Mode cloud ────────────────────────────────────────────────────────────
-CLOUD_MODE = False
+# Vrai sur Hugging Face : pas de dossier partagé, et fichiers effacés à chaque redémarrage
+CLOUD_MODE = bool(os.environ.get("SPACE_ID"))
 
 # ── Modèles Nowcast ───────────────────────────────────────────────────────
 NOWCAST_MODELS = ["Bridge", "U-MIDAS", "PC", "DFM"]

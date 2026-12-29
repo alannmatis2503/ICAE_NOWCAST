@@ -1,13 +1,14 @@
 __pycache__/
 *.pyc
-*.pyo
 .venv/
 venv/
+.pytest_cache/
 .env
-*.egg-info/
-dist/
-build/
 .streamlit/secrets.toml
-tests/output/
-Guide_Utilisateur_ICAE_BEAC.docx
+
+# Comptes et données : ne jamais publier
+donnees_acces/
+*comptes*.json
+*.xlsx
 *.docx
+*.pdf

@@ -1,246 +1,260 @@
 """Page Documentation / Aide."""
 import streamlit as st
 
+from config import CLOUD_MODE, CONSOLIDES, PIB_REF_YEAR, etiquette_pays, COUNTRY_CODES
+from core.forecast_engine import NOMS_METHODES, arima_disponible
+from core.redaction import _ACCROCHE
+
+DOSSIER = ("- **En ligne**, les fichiers importés sont traités sur les serveurs de Hugging Face. Pour des "
+           "données non publiées, utilisez l'application installée sur le poste." if CLOUD_MODE else
+           f"- **Dossier des classeurs ICAE** : l'application lit directement `{CONSOLIDES}`. Pour un "
+           "autre dossier, définir la variable Windows `ICAE_DOSSIER_CLASSEURS`.")
+
 st.title("📄 Documentation")
-st.markdown("""
-## Structure attendue du fichier ICAE Pays consolidé
-
-```
-📁 ICAE_XXX_Consolide.xlsx
-├── 📄 Consignes
-│   ├── Ligne 19 : Année de base
-│   └── Ligne 20 : Plage de lignes base (ex: 124:135)
-├── 📄 Codification
-│   └── Code | Label | Unité/Source | Secteur | PRIOR | Statut
-├── 📄 Donnees_calcul
-│   ├── Colonne A : Dates (YYYY-MM-DD)
-│   └── Colonnes B+ : Séries temporelles brutes
-├── 📄 CALCUL_ICAE
-│   ├── Ligne 1 : Inv_Ecart_Type (1/STDEV)
-│   ├── Ligne 2 : Pondération (a)
-│   ├── Ligne 9 : PRIOR MEDIAN (b)
-│   ├── Ligne 12 : Pondération finale
-│   ├── Lignes 14-15 : En-têtes
-│   └── Lignes 16+ : TCS par variable
-├── 📄 Contrib
-│   └── Contributions sectorielles par mois
-└── 📄 Resultats_Trim
-    └── ICAE trimestriel + GA + GT + contributions
-```
-
-## Structure du fichier CEMAC
-
-```
-📁 ICAE_CEMAC_Consolide.xlsx
-├── 📄 Poids_PIB → Code, Pays, PIB, Poids
-├── 📄 ICAE_Pays → Date, ICAE par pays, ICAE CEMAC, GA, GT
-├── 📄 ICAE_Trimestriel → Trimestre, ICAE par pays, GA Trim
-└── 📄 Consignes → Mode d'emploi
-```
-
-## Formules mathématiques
-
-### Taux de Croissance Symétrique (TCS)
-$$C_{j,t} = 200 \\times \\frac{X_{j,t} - X_{j,t-1}}{X_{j,t} + X_{j,t-1}}$$
-
-### Pondérations
-$$\\omega_j = \\frac{1}{\\sigma_j}, \\quad a_j = \\frac{\\omega_j}{\\sum \\omega_j}, \\quad Pond\\_finale_j = \\frac{a_j \\times b_j}{\\sum (a_j \\times b_j)}$$
-
-### Indice récursif
-$$I_t = I_{t-1} \\times \\frac{200 + \\Sigma m_t}{200 - \\Sigma m_t}$$
-
-### Normalisation base 100
-$$ICAE_t = 100 \\times \\frac{I_t}{\\overline{I}_{\\text{année de base}}}$$
-
-### ICAE CEMAC agrégé
-$$ICAE\\_CEMAC_t = \\sum_{i=1}^{6} w_i \\times ICAE_{i,t}, \\quad w_i = \\frac{PIB_i}{\\sum PIB_i}$$
-
----
-
-## Détection automatique des scénarios conjoncturels
-
-Le module Rapports détecte automatiquement le scénario conjoncturel de chaque pays en
-analysant l'évolution du **Glissement Annuel (GA) trimestriel** de l'ICAE. Voici les 7
-scénarios implémentés :
-
-| Scénario | Conditions | Exemple |
-|----------|-----------|---------|
-| **Reprise** | GA actuel > 0 **et** GA trimestre précédent < 0 | GA passe de −1,2 % à +2,5 % → l'activité renoue avec la croissance |
-| **Retournement** | GA actuel < 0 **et** GA trimestre précédent > 0 | GA passe de +3,1 % à −0,8 % → bascule en zone de contraction |
-| **Contraction aggravée** | GA actuel < 0, GA précédent < 0 **et** GA actuel < GA précédent | GA passe de −1,5 % à −3,2 % → le repli s'approfondit |
-| **Contraction** | GA actuel < 0 (autres cas) | GA = −2,0 %, GA précédent = −3,5 % → l'activité reste en contraction mais se redresse |
-| **Accélération** | GA actuel > GA précédent > 0 **et** GA actuel > GA il y a un an | GA passe de +2,0 % à +4,5 %, supérieur à celui d'il y a un an → dynamique haussière renforcée |
-| **Ralentissement** | GA actuel > 0 **et** GA actuel < GA précédent | GA passe de +5,0 % à +3,2 % → l'activité ralentit |
-| **Croissance stable** | GA actuel > 0 (autres cas) | GA = +3,0 %, GA précédent ≈ +3,1 % → rythme stable |
-
-Chaque scénario génère automatiquement un texte d'accroche et un paragraphe d'analyse
-adaptés, incluant les valeurs exactes du GA et les secteurs moteurs/freineurs.
-
----
-
-## Sélection des variables pour le Nowcast (Module 3)
-
-### Phase de sélection structurelle
-
-Cette phase, à réaliser tous les **2-3 ans**, détermine quels indicateurs haute
-fréquence sont les plus pertinents pour estimer le PIB en temps réel.
-
-**1. Depuis la feuille Codification** (méthode par défaut) :
-- Les variables avec `PRIOR > 0` et `Statut ≠ Inactif` sont automatiquement retenues
-- Nombre typique : 9 à 24 variables par pays
-
-**2. ACP + Corrélation avec le PIB** :
-- Les données **mensuelles** sont **annualisées** avant l'ACP :
-  - **Flux** (production, exportations, consommation…) → **somme** annuelle
-  - **Taux** (IPC, ratio de créances…) → **moyenne** annuelle
-  - **Stocks** (masse monétaire, crédit…) → **valeur de fin de période** (last)
-- L'ACP identifie les composantes principales et les loadings
-- Le **PIB** est traité comme **variable supplémentaire** : il est projeté sur le cercle
-  de corrélation sans influencer le calcul des axes
-- Les variables les plus proches du PIB sur le cercle (forte corrélation avec les axes
-  sur lesquels le PIB se projette) sont les meilleures candidates
-
-### Types d'agrégation mensuel → trimestriel
-
-La classification par défaut utilise des mots-clés dans le nom de la variable :
-
-| Type | Mots-clés reconnus | Agrégation |
-|------|-------------------|------------|
-| **Flux** | production, exportation, importation, chiffre d'affaires, recettes, dépenses, transport | Somme des 3 mois |
-| **Taux** | taux, IPC, ratio, variation M2, créances douteuses | Moyenne des 3 mois |
-| **Stock** | monnaie, M2, circulation fiduciaire, crédit à l'économie, créances nettes, inverse créances douteuses | Valeur du dernier mois |
-
-L'utilisateur peut modifier manuellement le type d'agrégation pour chaque variable.
-
----
-
-## Méthodes de trimestrialisation du PIB (Module 3 — Nowcast)
-
-Le module Nowcast nécessite un PIB **trimestriel**. Si seul un PIB annuel est disponible,
-l'application propose deux méthodes de désagrégation temporelle (trimestrialisation) :
-
----
-
-### 1. Chow-Lin
-
-**Principe :** Méthode par régression sur un indicateur haute fréquence (HF). Elle redistribue
-le total annuel en trimestres en s'appuyant sur la dynamique d'un indicateur observé à
-fréquence trimestrielle (ex : ICAE, indice de production).
-
-**Modèle :**
-$$Y_t = \\beta X_t + u_t, \\quad u_t = \\rho u_{t-1} + \\varepsilon_t$$
-
-où $Y_t$ est le PIB trimestriel inconnu, $X_t$ l'indicateur HF, et $u_t$ un résidu autocorrélé
-d'ordre 1 (AR1, coefficient $\\rho$ estimé par MV).
-
-**Étapes :**
-1. Régresser le PIB annuel $Y^A$ sur l'indicateur annualisé $X^A$ : $\\hat{\\beta} = (X^{A\\prime} \\Sigma^{-1} X^A)^{-1} X^{A\\prime} \\Sigma^{-1} Y^A$
-2. Calculer les résidus annuels : $\\hat{u}^A = Y^A - X^A \\hat{\\beta}$
-3. Distribuer les résidus aux trimestres via la matrice de dispersion de Chow-Lin
-4. Résultat : $\\hat{Y}_t = X_t \\hat{\\beta} + D_t \\hat{u}^A$, avec contrainte $\\sum_{t \\in A} \\hat{Y}_t = Y^A$
-
-**Usage :** Préférable quand un bon indicateur trimestriel est disponible et corrélé avec le PIB.
-
----
-
-### 2. Denton-Cholette
-
-**Principe :** Méthode de benchmarking par minimisation des variations. Elle répartit
-le total annuel en trimestres en perturbant le moins possible le profil d'un indicateur
-de référence (ou une interpolation linéaire si aucun indicateur n'est fourni).
-
-**Fonction objectif (variante proportionnelle) :**
-
-$$\\min_{\\hat{Y}} \\sum_{t=2}^{T} \\left(\\frac{\\hat{Y}_t}{\\hat{X}_t} - \\frac{\\hat{Y}_{t-1}}{\\hat{X}_{t-1}}\\right)^2 \\quad \\text{s.c.} \\quad \\sum_{t \\in A} \\hat{Y}_t = Y^A$$
-
-ou $\\hat{X}_t$ est l'indicateur (ou 1 si aucun indicateur), et la contrainte impose la
-coherence avec les totaux annuels.
-
-**Variante additive :**
-
-$$\\min_{\\hat{Y}} \\sum_{t=2}^{T} \\left[(\\hat{Y}_t - \\hat{X}_t) - (\\hat{Y}_{t-1} - \\hat{X}_{t-1})\\right]^2$$
-
-**Usage :** Recommandé quand aucun indicateur HF n'est disponible ou en cas de doute
-sur la qualité de l'indicateur.
-
----
-
-### Contrainte d'agrégation temporelle
-
-Dans les deux méthodes, la contrainte fondamentale est :
-$$\\sum_{q=1}^{4} \\hat{Y}_{A,q} = Y^A \\quad \\forall A$$
-
-(la somme des 4 trimestres reconstitue exactement le total annuel observé).
-
----
-
-### Choix automatique dans l'application
-
-| Condition | Méthode utilisée |
-|-----------|-----------------|
-| Indicateur HF fourni | Chow-Lin |
-| Pas d'indicateur HF | Denton-Cholette |
-
----
-
-## Méthodes de prévision (Module 2)
-
-Le module de prévisions propose **8 méthodes** pour prolonger chaque série temporelle.
-L'application les évalue toutes et recommande automatiquement la meilleure.
-
-### Méthodes naïves
-
-| Méthode | Description |
-|---------|-------------|
-| **MM3** | **Moyenne mobile 3** — Moyenne des 3 dernières observations, reproduite sur l'horizon. Simple et stable pour les séries peu volatiles. |
-| **MM6** | **Moyenne mobile 6** — Idem avec une fenêtre de 6 mois. Lisse davantage les fluctuations. |
-| **MM12** | **Moyenne mobile 12** — Fenêtre d'un an. Capture le niveau moyen annuel et élimine la saisonnalité. |
-| **NS** | **Naïve Saisonnière** — $X_{t+h} = X_{t+h-12}$ : reproduit la valeur de la même période l'année précédente. Adaptée aux séries à profil saisonnier marqué. |
-| **CS** | **Croissance Saisonnière** — Applique le taux de croissance annuel récent au profil saisonnier : $X_{t+h} = X_{t+h-12} \\times \\frac{X_t}{X_{t-12}}$. Capte à la fois la saisonnalité et la tendance. |
-| **TL** | **Tendance Linéaire** — Régression linéaire sur les 24 dernières observations, puis extrapolation. Adaptée aux séries avec tendance régulière sans rupture. |
-
-### Méthodes statistiques avancées
-
-| Méthode | Description |
-|---------|-------------|
-| **ARIMA** | **Auto-ARIMA** — Modèle ARIMA saisonnier (m=12) sélectionné automatiquement par le critère AIC (via `pmdarima`). Identifie l'ordre optimal (p,d,q)(P,D,Q). Requiert au moins 24 observations. Fournit des intervalles de confiance à 80 %. |
-| **ETS** | **Lissage exponentiel** — Holt-Winters (tendance + saisonnalité additive) via `statsmodels`. Décompose la série en niveau, tendance et composante saisonnière. Requiert au moins 24 observations. |
-
-### Sélection automatique de la meilleure méthode
-
-L'application recommande la meilleure méthode **par variable** en se basant sur le
-**MAPE** (Mean Absolute Percentage Error) calculé par **backtesting glissant** :
-
-1. **Validation glissante** : sur les 12 dernières observations, à chaque pas $t$,
-   le modèle est entraîné sur les données jusqu'à $t-1$ et prédit la valeur en $t$.
-2. **Calcul du MAPE** : $\\text{MAPE} = \\frac{100}{n} \\sum \\left| \\frac{A_t - P_t}{A_t} \\right|$
-   où $A_t$ est la valeur observée et $P_t$ la prévision.
-3. **Sélection** : la méthode avec le **MAPE le plus bas** est recommandée.
-
-Trois métriques sont calculées pour chaque méthode : **MAPE**, **RMSE** et **MAE**.
-L'utilisateur peut consulter le tableau comparatif et choisir un autre critère ou
-remplacer manuellement la méthode recommandée.
-
----
-
-## Modules
-
-| Module | Description |
-|--------|-------------|
-| **Module 1 — ICAE** | Calcul de l'ICAE à partir du fichier consolidé |
-| **Module 2 — Prévisions** | Prolongation des séries par 8 méthodes (MM3/6/12, NS, CS, TL, ARIMA, ETS) |
-| **Module 3 — Nowcast** | Estimation du PIB en temps réel (Bridge, U-MIDAS, PC, DFM) |
-| **Module 4 — Agrégation CEMAC** | Agrégation pondérée de l'ICAE et du PIB Nowcast des 6 pays |
-| **Module 5 — Rapports** | Génération de Notes Word (ICAE + Nowcast) |
-
-## Profils pays
-
-| Pays | Code | Variables | Année base | Notes |
-|------|------|-----------|------------|-------|
-| Cameroun | CMR | 22 | 2023 | Standard |
-| Congo | CNG | 19 | 2023 | Données démarrent mars 2014 |
-| Gabon | GAB | 24 | 2023 | Standard |
-| Guinée Éq. | GNQ | 18 | 2023 | Poids égaux (Inv_ET=1) |
-| RCA | RCA | 22 | 2023 | Standard |
-| Tchad | TCD | 9 | **2015** | Base différente ! |
+t = st.tabs(["Démarrer", "Calcul de l'ICAE", "Contributions", "Prévisions", "Nowcast", "CEMAC",
+             "Rapports", "Fichiers Excel", "Accès"])
+
+with t[0]:
+    st.markdown(f"""
+### Parcours habituel
+1. **Module 1** : charger le classeur d'un pays, vérifier l'année de base et les pondérations, lancer
+   le calcul.
+2. **Module 2** : prolonger les séries, choisir ou corriger les prévisions, puis *Valider et
+   recalculer l'ICAE*.
+3. **Module 3** : charger le PIB et estimer les trimestres qui ne sont pas encore publiés.
+4. **Module 4** : agréger les six pays (accès CEMAC).
+5. **Module 5** : relire, compléter et télécharger la note Word.
+
+Les résultats passent d'un module à l'autre tant que la page du navigateur reste ouverte. Ils ne sont
+pas enregistrés : téléchargez les classeurs à conserver. Quand un fichier ou un paramètre change après
+un calcul, un avertissement ⚠️ demande de relancer le calcul.
+
+### D'où viennent les fichiers
+- **Importer un fichier** : le fichier est choisi sur le poste.
+{DOSSIER}
+
+### Codes des pays
+""" + "\n".join(f"- {etiquette_pays(c)}" for c in COUNTRY_CODES))
+
+with t[1]:
+    st.markdown(r"""
+### Étapes
+**1. Taux de croissance symétrique** de chaque variable :
+$$C_{j,t} = 200 \times \frac{X_{j,t} - X_{j,t-1}}{X_{j,t} + X_{j,t-1}}$$
+Il n'est calculé que si les deux mois sont renseignés.
+
+**2. Pondération** : inverse de l'écart-type $\sigma_j$ des taux, multiplié par le PRIOR $b_j$ :
+$$a_j = \frac{1/\sigma_j}{\sum_k 1/\sigma_k}, \qquad p_j = \frac{a_j\, b_j}{\sum_k a_k\, b_k}$$
+
+**3. Taux composite et indice** :
+$$S_t = \sum_j p_j\, C_{j,t}, \qquad I_t = I_{t-1} \times \frac{200 + S_t}{200 - S_t}$$
+
+**4. Base 100** : l'indice est divisé par sa moyenne sur l'année de base.
+
+L'ICAE trimestriel est la moyenne des trois mois. Le glissement annuel (GA) compare un trimestre au même
+trimestre de l'année précédente, le glissement trimestriel (GT) au trimestre précédent.
+
+### Écart-type : trois réglages
+| Réglage | Calcul |
+|---|---|
+| Fixe | Écart-type des taux pendant l'année de base (cas général) |
+| Glissant | Écart-type des mois précédents ; les poids changent chaque mois |
+| Uniforme | Même valeur pour toutes les variables ; seul le PRIOR compte |
+
+Le réglage du classeur est reconnu à la lecture. La **Guinée équatoriale** utilise « Uniforme ». Le
+**Tchad** a 2015 pour année de base, les autres pays 2023.
+
+### Écarter une variable
+Mettre son statut à « Inactif » ou son PRIOR à 0 : les deux ont le même effet.
+""")
+
+with t[2]:
+    st.markdown(r"""
+### Contributions sectorielles
+La somme des contributions est **exactement égale au glissement annuel**, sans coefficient correcteur.
+
+**1. En points d'indice.** La formule de l'indice équivaut à
+$$ICAE_t - ICAE_{t-1} = S_t \times \frac{ICAE_t + ICAE_{t-1}}{200}$$
+La variation mensuelle se répartit donc sans reste entre les variables :
+$$\Delta_{j,t} = p_j\, C_{j,t} \times \frac{ICAE_t + ICAE_{t-1}}{200}$$
+
+**2. Sur un an.** On cumule les $\Delta$ de chaque secteur, puis on prend la moyenne trimestrielle
+$N_{s,T}$ de ce cumul. La contribution du secteur $s$ est
+$$c_{s,T} = 100 \times \frac{N_{s,T} - N_{s,T-4}}{ICAE_{T-4}}, \qquad \sum_s c_{s,T} = GA_T$$
+
+**Lecture.** « +3,4 points » : sans ce secteur, le glissement annuel aurait été plus faible de 3,4 points
+de pourcentage.
+
+L'ancienne version multipliait les contributions par un coefficient pour les ramener au GA. Quand leur
+somme était proche de zéro ou négative, les valeurs explosaient ou changeaient de signe.
+
+### Contributions des pays à l'ICAE CEMAC
+Part du pays dans l'indice CEMAC (poids × ICAE rebasé), moins cette part un an plus tôt, rapportée à
+l'ICAE CEMAC d'un an plus tôt. La somme est égale au GA de la CEMAC.
+""")
+
+with t[3]:
+    st.markdown("""
+### Prévision univariée
+Chaque série est prolongée à partir de son seul passé. La prévision part de la **dernière observation de
+la variable** : si elle s'arrête avant les autres, les mois manquants sont aussi prévus.
+
+| Code | Méthode |
+|---|---|
+""" + "\n".join(f"| {c} | {n} |" for c, n in NOMS_METHODES.items()) + (
+        "" if arima_disponible() else
+        "\n\nARIMA n'est pas proposé sur ce poste : il demande `pip install pmdarima`.") + """
+
+La tendance linéaire porte sur les 24 derniers mois, les 12 derniers trimestres ou les 10 dernières années.
+La saison est de 12 mois ou de 4 trimestres. La méthode saisonnière n'existe pas pour des données annuelles.
+
+### Choix de la méthode
+Chacune des dernières observations est prévue avec les seules données qui la précèdent (**fenêtre de
+test**), puis comparée à la valeur réelle.
+- **MAPE** : erreur moyenne en pourcentage. Vide si une valeur est proche de zéro.
+- **MAE** : erreur moyenne dans l'unité de la variable.
+- **RMSE** : comme la MAE, mais les grosses erreurs comptent davantage.
+
+La méthode à l'erreur la plus faible est proposée ; elle peut être changée, et chaque valeur prévue peut
+être corrigée à la main.
+
+### Désagrégation temporelle
+Transforme une série annuelle en série trimestrielle ou mensuelle ; la somme redonne la valeur annuelle.
+
+| Méthode | Principe |
+|---|---|
+| Chow-Lin | Suit le profil d'indicateurs, écarts autocorrélés |
+| Fernandez / Ecotrim | Suit le profil d'indicateurs, écarts en marche aléatoire |
+| Denton-Cholette | Sans indicateur : le profil le plus lisse possible |
+| Uniforme | Valeur annuelle divisée par le nombre de périodes |
+
+Les indicateurs sont rapprochés **par date**. Il faut au moins cinq années complètes en commun ; sinon
+l'application utilise Denton-Cholette et le signale.
+""")
+
+with t[4]:
+    st.markdown("""
+### Principe
+Les indicateurs mensuels vont plus loin que le PIB. Les modèles apprennent leur lien avec le PIB sur le
+passé, puis estiment les **trimestres postérieurs au dernier PIB connu**. Si les indicateurs s'arrêtent en
+même temps que le PIB, il n'y a rien à estimer : prolongez-les dans le Module 2.
+
+### Glissement annuel ou niveau
+- **Glissement annuel (GA)**, réglage par défaut : le GA du PIB est expliqué par celui des indicateurs
+  (borné à ±100 %), puis appliqué au PIB du même trimestre de l'année précédente.
+- **Niveau** : le PIB est expliqué directement par le niveau des indicateurs. L'estimation peut faire un
+  saut par rapport au dernier PIB connu.
+
+| Modèle | Le PIB est expliqué par |
+|---|---|
+| Bridge | le facteur commun des indicateurs, son retard, et les deux indicateurs les plus corrélés, retardés d'un trimestre |
+| U-MIDAS | l'indicateur le plus corrélé et ses deux retards |
+| PC | les premières composantes principales des indicateurs |
+| DFM (simplifié) | le facteur commun et son retard |
+
+**Trimestres de validation** : les derniers PIB connus sont retirés puis estimés. Le RMSE obtenu sert à
+recommander un modèle. Il est comparé à un **repère** : le dernier GA connu, simplement prolongé. Un modèle
+qui ne fait pas mieux n'apporte rien. L'erreur d'ajustement, toujours plus faible, ne mesure pas la qualité d'une
+prévision.
+
+### Fichier du PIB
+Périodes en première colonne (`2014` pour l'annuel, `2014T1` pour le trimestriel), une colonne par pays. Un
+PIB annuel est d'abord trimestrialisé.
+
+### Passage du mensuel au trimestriel
+| Type | Exemples | Calcul |
+|---|---|---|
+| Flux | production, exportations, recettes | Somme ; un trimestre incomplet est ramené à trois mois |
+| Taux | prix, taux, ratios | Moyenne |
+| Stock | monnaie, crédits | Dernière valeur |
+
+### Choix des indicateurs
+- **Codification** : les variables actives de l'ICAE.
+- **ACP et corrélation avec le PIB** : sur données annuelles ; seules les variables qui dépassent les deux
+  seuils sont reprises. À refaire tous les deux ou trois ans.
+""")
+
+with t[5]:
+    st.markdown(rf"""
+### Agrégation
+Chaque ICAE est ramené à 100 sur une **année de base commune**, puis pondéré par le PIB :
+$$ICAE^{{CEMAC}}_t = \sum_i w_i \times ICAE_{{i,t}}, \qquad w_i = \frac{{PIB_i}}{{\sum_k PIB_k}}$$
+
+Les poids par défaut sont les PIB de {PIB_REF_YEAR}. Ils peuvent être modifiés dans le tableau, ou lus dans
+un fichier de PIB annuel (années en lignes et pays en colonnes, ou l'inverse).
+
+Si un pays n'a pas de donnée un mois donné, les poids des autres sont augmentés en proportion. La période
+proposée est celle que tous les pays couvrent.
+
+### PIB Nowcast
+Somme des PIB trimestriels, observés puis estimés, des pays traités dans le Module 3. Tant que les six pays
+ne sont pas traités, le total affiché est partiel et signalé comme tel.
+""")
+
+with t[6]:
+    st.markdown("""
+### Note ICAE
+Le texte proposé décrit les chiffres des deux trimestres choisis : évolution, contributions, comparaison
+avec le trimestre et l'année précédents. **Il ne donne pas les causes** : ajoutez-les dans « Complément de
+l'analyste ». Vos modifications sont conservées tant que le trimestre, le pays et le calcul ne changent pas.
+
+| Situation détectée | Exemple d'accroche |
+|---|---|
+""" + "\n".join(f"| {k.replace('_', ' ').capitalize()} | {v[0].format(de='du pays')}. |"
+                for k, v in _ACCROCHE.items()) + """
+
+La situation est déduite du signe du GA et de sa comparaison avec le trimestre précédent, après arrondi à
+une décimale.
+
+### Importer un fichier
+Le Module 5 accepte un classeur ICAE de pays, y compris exporté par l'application, ou un tableau simple
+avec les colonnes `Trimestre` et `GA_Trim`. `ICAE_Trim`, `GT_Trim` et une feuille `Contributions` (une
+colonne par secteur) sont facultatifs.
+""")
+
+with t[7]:
+    st.markdown("""
+### Classeur d'un pays
+| Feuille | Contenu |
+|---|---|
+| `Consignes` | Année de base |
+| `Codification` | Code, Label, Secteur, PRIOR, Statut |
+| `Donnees_calcul` | Dates en colonne A, une série par colonne |
+
+Seules `Codification` et `Donnees_calcul` sont obligatoires.
+
+### Classeurs exportés
+Toutes les étapes du calcul sont en **formules Excel** : modifier une donnée, un PRIOR ou un statut dans
+Excel met les résultats à jour.
+
+| Export | En formules | En valeurs |
+|---|---|---|
+| ICAE d'un pays | Taux, poids, indice, ICAE, contributions, trimestres | Données d'origine et prévues |
+| Prévisions | MM, NS, CS, TL, erreurs, valeur retenue | ARIMA, ETS |
+| Nowcast | GA, PIB prolongé, erreurs, agrégation trimestrielle | Estimations des modèles |
+| CEMAC | Rebasage, agrégat, GA, contributions | ICAE des pays, PIB |
+| Désagrégation | Contrôle des sommes annuelles | Chow-Lin, Fernandez, Denton |
+
+ARIMA, ETS, les modèles de nowcast et la désagrégation reposent sur des algorithmes qu'Excel ne peut pas
+refaire ; leurs résultats sont copiés et signalés dans la feuille `Notes_export`.
+
+Ouvrez le fichier dans Excel et cliquez sur *Activer la modification* s'il s'ouvre en mode protégé.
+""")
+
+with t[8]:
+    st.markdown("""
+### Comptes
+Le premier compte créé est administrateur. Il crée les autres dans **Gestion des accès**.
+
+| Accès donné | Ce qui s'ouvre |
+|---|---|
+| Un ou plusieurs pays | Modules 1, 2, 3 et 5, pour ces pays seulement |
+| CEMAC | Module 4, avec les ICAE des six pays, et note CEMAC |
+| Administrateur | Tout, et la gestion des comptes |
+
+Le contrôle porte sur les données chargées, pas seulement sur les menus : le fichier d'un pays non autorisé
+est refusé. Après cinq mots de passe erronés, le compte est bloqué quelques minutes.
+
+Ces droits s'appliquent **dans l'application**. Ils ne protègent pas les fichiers Excel du poste ou du
+réseau : c'est le rôle des droits du dossier.
 """)

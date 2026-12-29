@@ -1,326 +1,167 @@
-"""Graphiques Plotly réutilisables."""
+"""Graphiques Plotly de l'application.
+
+Une couleur désigne toujours le même secteur, le même pays ou le même modèle,
+quel que soit le filtre. Les valeurs observées et les totaux sont en noir.
+"""
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
-from config import COLOR_HIST, COLOR_FCST, COLOR_HIST_BG, COLOR_FCST_BG
+
+from config import (
+    COULEUR_AUTRE, COULEURS, COULEURS_MODELES, COULEURS_PAYS, COULEURS_SECTEURS,
+    ENCRE, cle_secteur, libelle_secteur, nom_pays)
+from core.nowcast_engine import serie_prolongee
+from core.periodes import label_trimestre
 
 
-def chart_icae_monthly(dates, icae, title="ICAE mensuel",
-                       fcst_start=None):
-    """Graphique ICAE mensuel avec zone prévisions."""
-    fig = go.Figure()
-    dates = pd.to_datetime(dates)
+def couleur_serie(nom: str) -> str:
+    """Couleur fixe d'un secteur ou d'un pays (code ou nom)."""
+    if nom in COULEURS_PAYS:
+        return COULEURS_PAYS[nom]
+    for code, c in COULEURS_PAYS.items():
+        if nom == nom_pays(code):
+            return c
+    return COULEURS_SECTEURS.get(cle_secteur(nom), COULEUR_AUTRE)
 
-    if fcst_start is not None:
-        mask_hist = dates < fcst_start
-        mask_fcst = dates >= fcst_start
-        fig.add_trace(go.Scatter(
-            x=dates[mask_hist], y=icae[mask_hist],
-            mode="lines", name="Historique",
-            line=dict(color=COLOR_HIST, width=2),
-        ))
-        fig.add_trace(go.Scatter(
-            x=dates[mask_fcst], y=icae[mask_fcst],
-            mode="lines", name="Prévision",
-            line=dict(color=COLOR_FCST, width=2, dash="dash"),
-        ))
-    else:
-        fig.add_trace(go.Scatter(
-            x=dates, y=icae,
-            mode="lines", name="ICAE",
-            line=dict(color=COLOR_HIST, width=2),
-        ))
 
+def nom_serie(nom: str) -> str:
+    return nom_pays(nom) if nom in COULEURS_PAYS else libelle_secteur(nom)
+
+
+def _mise_en_page(fig, titre, y, x="", categorie=False) -> go.Figure:
     fig.update_layout(
-        title=title,
-        xaxis_title="Date", yaxis_title="ICAE",
-        template="plotly_white",
-        hovermode="x unified",
-    )
+        title=dict(text=titre, font=dict(size=16)), template="plotly_white",
+        hovermode="x unified", separators=", ", bargap=0.25,
+        legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="left", x=0),
+        margin=dict(l=60, r=20, t=50, b=40), height=460)
+    fig.update_yaxes(title=y, zeroline=True, zerolinecolor="#9c9c9c", gridcolor="#ececec")
+    fig.update_xaxes(title=x, showgrid=False)
+    if categorie:
+        fig.update_xaxes(type="category", nticks=16)
     return fig
 
 
-def chart_ga_bars(dates, ga, title="Glissement annuel (%)",
-                  fcst_start=None):
-    """Courbe de glissement annuel avec zone positive/négative."""
+def _ligne(x, y, nom, couleur, **k):
+    trait = dict(color=couleur, width=k.pop("largeur", 2), dash=k.pop("tirets", "solid"))
+    return go.Scatter(x=x, y=y, name=nom, line=trait, mode=k.pop("mode", "lines"),
+                      hovertemplate="%{y:,.2f}", **k)
+
+
+def chart_icae(x, series: dict, titre: str, debut_prevu=None, categorie=False) -> go.Figure:
+    """Niveaux d'indice. series : {nom: valeurs} ; la première est mise en avant.
+
+    debut_prevu : première date prévue ; la suite est tracée en tirets.
+    """
     fig = go.Figure()
-    dates = pd.to_datetime(dates) if not isinstance(dates, pd.DatetimeIndex) else dates
-    ga_arr = np.array(ga, dtype=float)
-
-    fig.add_trace(go.Scatter(
-        x=dates, y=ga_arr,
-        mode="lines",
-        name="GA (%)",
-        line=dict(color=COLOR_HIST, width=2),
-        fill="tozeroy",
-    ))
-    fig.add_hline(y=0, line_dash="dash", line_color="grey", line_width=1)
-    fig.update_layout(
-        title=title,
-        xaxis_title="Date", yaxis_title="GA (%)",
-        template="plotly_white",
-    )
-    return fig
+    x = pd.Index(x)
+    for i, (nom, v) in enumerate(series.items()):
+        v = np.asarray(v, dtype=float)
+        coul = (ENCRE if len(series) > 1 else COULEURS[0]) if i == 0 else couleur_serie(nom)
+        large = 3 if i == 0 and len(series) > 1 else 2
+        if i == 0 and debut_prevu is not None and (x >= debut_prevu).any():
+            k = int(np.argmax(x >= debut_prevu))
+            fig.add_trace(_ligne(x[:k], v[:k], nom, coul, largeur=large))
+            fig.add_trace(_ligne(x[max(k - 1, 0):], v[max(k - 1, 0):], f"{nom} (avec prévisions)",
+                                 coul, largeur=large, tirets="dot"))
+        else:
+            fig.add_trace(_ligne(x, v, nom_serie(nom) if i else nom, coul, largeur=large))
+    fig.update_layout(showlegend=len(fig.data) > 1)
+    return _mise_en_page(fig, titre, "Indice", categorie=categorie)
 
 
-def chart_contributions(dates, contrib_df, title="Contributions sectorielles"):
-    """Barres empilées des contributions sectorielles."""
+def chart_ga(x, ga, titre: str, nom="Glissement annuel") -> go.Figure:
+    fig = go.Figure(_ligne(x, ga, nom, COULEURS[0], fill="tozeroy",
+                           fillcolor="rgba(37,125,224,0.12)"))
+    return _mise_en_page(fig, titre, "%")
+
+
+def chart_contributions(x, contrib: pd.DataFrame, total, titre: str, nom_total: str,
+                        unite="Points de %", idx_prevu: int | None = None,
+                        categorie=False, suffixe="avec prévisions") -> go.Figure:
+    """Barres empilées des contributions et courbe du total, qui en est la somme.
+
+    idx_prevu : position à partir de laquelle les valeurs reposent sur des prévisions.
+    """
     fig = go.Figure()
-    dates = pd.to_datetime(dates)
-    colors = ["#4472C4", "#ED7D31", "#A5A5A5", "#FFC000",
-              "#5B9BD5", "#70AD47", "#264478", "#9B59B6"]
-
-    cols = [c for c in contrib_df.columns if c != "Date"]
-    for i, col in enumerate(cols):
+    x = list(x)
+    prevu = np.arange(len(x)) >= (len(x) if idx_prevu is None else idx_prevu)
+    for c in contrib.columns:
         fig.add_trace(go.Bar(
-            x=dates, y=contrib_df[col],
-            name=col,
-            marker_color=colors[i % len(colors)],
-        ))
-
-    fig.update_layout(
-        barmode="relative",
-        title=title,
-        xaxis_title="Date", yaxis_title="Contribution",
-        template="plotly_white",
-    )
-    return fig
-
-
-def chart_nowcast(pib_q, results, title="PIB observé vs Nowcasts"):
-    """PIB observé + estimations Nowcast."""
-    fig = go.Figure()
-    colors = {"Bridge": "#4472C4", "U-MIDAS": "#ED7D31",
-              "PC": "#A5A5A5", "DFM": "#FFC000"}
-
-    # PIB observé
-    fig.add_trace(go.Scatter(
-        x=pib_q.index.to_timestamp() if hasattr(pib_q.index, 'to_timestamp') else pib_q.index,
-        y=pib_q.values,
-        mode="lines+markers", name="PIB observé",
-        line=dict(color="black", width=3),
-    ))
-
-    for name, r in results.items():
-        if name.startswith("_") or not isinstance(r, dict) or "forecast" not in r:
-            continue
-        fc = r["forecast"]
-        idx = fc.index.to_timestamp() if hasattr(fc.index, 'to_timestamp') else fc.index
-        fig.add_trace(go.Scatter(
-            x=idx, y=fc.values,
-            mode="lines", name=name,
-            line=dict(color=colors.get(name, "#888"), width=2),
-        ))
-
-    fig.update_layout(
-        title=title,
-        xaxis_title="Trimestre", yaxis_title="PIB",
-        template="plotly_white",
-        hovermode="x unified",
-    )
-    return fig
-
-
-def chart_forecast_comparison(series, forecasts, selected_method,
-                              dates_hist, dates_fcst, var_name):
-    """Graphique de comparaison des méthodes de prévision."""
-    fig = go.Figure()
-    method_colors = {
-        "MM3": "#4472C4", "MM6": "#ED7D31", "MM12": "#A5A5A5",
-        "NS": "#FFC000", "CS": "#5B9BD5", "TL": "#70AD47",
-        "ARIMA": "#264478", "ETS": "#9B59B6",
-    }
-
-    # Historique
-    fig.add_trace(go.Scatter(
-        x=dates_hist, y=series,
-        mode="lines", name="Historique",
-        line=dict(color=COLOR_HIST, width=2),
-    ))
-
-    # Dernier point historique pour juxtaposition
-    last_hist_date = dates_hist[-1] if len(dates_hist) > 0 else None
-    last_hist_val = series[-1] if len(series) > 0 else None
-
-    # Prévisions par méthode — connectées au dernier point historique
-    for method, values in forecasts.items():
-        is_selected = method == selected_method
-        # Juxtaposer : on ajoute le dernier point historique au début de la courbe
-        if last_hist_date is not None and last_hist_val is not None:
-            x_vals = np.concatenate([[last_hist_date], dates_fcst])
-            y_vals = np.concatenate([[last_hist_val], values])
-        else:
-            x_vals = dates_fcst
-            y_vals = values
-        fig.add_trace(go.Scatter(
-            x=x_vals, y=y_vals,
-            mode="lines+markers", name=method,
-            line=dict(
-                color=method_colors.get(method, "#888"),
-                width=4 if is_selected else 1,
-                dash="solid" if is_selected else "dot",
-            ),
-            opacity=1.0 if is_selected else 0.5,
-        ))
-
-    fig.update_layout(
-        title=f"Prévisions — {var_name}",
-        xaxis_title="Date", yaxis_title="Valeur",
-        template="plotly_white",
-        hovermode="x unified",
-    )
-    return fig
-
-
-def chart_ga_nowcast(pib_q, results, title="GA du PIB et des Nowcasts"):
-    """Glissement annuel du PIB observé et des nowcasts."""
-    fig = go.Figure()
-    colors = {"PIB_observe": "black", "Bridge": "#4472C4",
-              "U-MIDAS": "#ED7D31", "PC": "#A5A5A5", "DFM": "#FFC000"}
-
-    # GA PIB observé
-    ga_pib = (pib_q / pib_q.shift(4) - 1) * 100
-    idx = ga_pib.index.to_timestamp() if hasattr(ga_pib.index, 'to_timestamp') else ga_pib.index
-    fig.add_trace(go.Bar(
-        x=idx, y=ga_pib.values,
-        name="PIB observé",
-        marker_color="black", opacity=0.6,
-    ))
-
-    for name, r in results.items():
-        if name.startswith("_") or not isinstance(r, dict) or "forecast" not in r:
-            continue
-        fc = r["forecast"]
-        ga_fc = (fc / fc.shift(4) - 1) * 100
-        fc_idx = ga_fc.index.to_timestamp() if hasattr(ga_fc.index, 'to_timestamp') else ga_fc.index
-        fig.add_trace(go.Scatter(
-            x=fc_idx, y=ga_fc.values,
-            mode="lines+markers", name=f"GA {name}",
-            line=dict(color=colors.get(name, "#888"), width=2),
-        ))
-
-    fig.update_layout(
-        title=title,
-        xaxis_title="Trimestre", yaxis_title="GA (%)",
-        template="plotly_white",
-    )
-    return fig
-
-
-def fig_to_png_bytes(fig, width=900, height=500) -> bytes:
-    """Convertit un graphique Plotly en bytes PNG."""
-    try:
-        return fig.to_image(format="png", width=width, height=height,
-                            engine="kaleido")
-    except Exception:
-        return None
-
-
-# ────────────────────────────────────────────────────────────────────────────
-# Graphique trimestriel : barres empilées contributions + courbe GA
-# ────────────────────────────────────────────────────────────────────────────
-SECTOR_COLORS = {
-    "Produits de base": "#4472C4",
-    "Demande privée": "#ED7D31",
-    "Secteur public": "#A5A5A5",
-    "Financement du secteur privé": "#FFC000",
-}
-_DEFAULT_COLORS = ["#5B9BD5", "#70AD47", "#264478", "#9B59B6",
-                   "#4472C4", "#ED7D31", "#A5A5A5", "#FFC000"]
-
-
-def chart_quarterly_contrib_ga(
-    contrib_trim: pd.DataFrame,
-    ga_trim: pd.Series,
-    trimestres: list[str],
-    title: str = "Contributions sectorielles au GA de l'ICAE (trimestriel)",
-    forecast_start_idx: int | None = None,
-) -> go.Figure:
-    """
-    Barres empilées (contributions sectorielles) + courbe GA de l'ICAE,
-    trimestriel.
-
-    Parameters
-    ----------
-    contrib_trim : DataFrame avec colonnes = secteurs
-    ga_trim : Series de GA trimestriel (%)
-    trimestres : liste de labels trimestre (ex: ["2024T1", "2024T2", ...])
-    forecast_start_idx : index à partir duquel les données sont prédites
-                         (pointillés sur la courbe, hachures sur les barres)
-    """
-    fig = make_subplots(specs=[[{"secondary_y": False}]])
-
-    sector_cols = [c for c in contrib_trim.columns
-                   if c not in ("trimestre", "Date", "_quarter")]
-
-    # Barres empilées par secteur
-    for i, sect in enumerate(sector_cols):
-        vals = contrib_trim[sect].values
-        color = SECTOR_COLORS.get(sect, _DEFAULT_COLORS[i % len(_DEFAULT_COLORS)])
-
-        if forecast_start_idx is not None and forecast_start_idx < len(vals):
-            # Partie historique
-            hist_vals = list(vals[:forecast_start_idx]) + [None] * (len(vals) - forecast_start_idx)
-            fig.add_trace(go.Bar(
-                x=trimestres, y=hist_vals,
-                name=sect, marker_color=color,
-                legendgroup=sect, showlegend=True,
-            ))
-            # Partie prévue (pattern hachuré)
-            fcst_vals = [None] * forecast_start_idx + list(vals[forecast_start_idx:])
-            fig.add_trace(go.Bar(
-                x=trimestres, y=fcst_vals,
-                name=f"{sect} (proj.)", marker_color=color,
-                marker_pattern_shape="/", opacity=0.6,
-                legendgroup=sect, showlegend=False,
-            ))
-        else:
-            fig.add_trace(go.Bar(
-                x=trimestres, y=vals,
-                name=sect, marker_color=color,
-            ))
-
-    # Courbe GA ICAE
-    ga_vals = ga_trim.values if hasattr(ga_trim, "values") else ga_trim
-    if forecast_start_idx is not None and forecast_start_idx < len(ga_vals):
-        # Historique (trait plein)
-        hist_ga = list(ga_vals[:forecast_start_idx]) + [ga_vals[forecast_start_idx]] if forecast_start_idx < len(ga_vals) else list(ga_vals[:forecast_start_idx])
-        hist_x = trimestres[:forecast_start_idx + 1] if forecast_start_idx < len(trimestres) else trimestres[:forecast_start_idx]
-        fig.add_trace(go.Scatter(
-            x=hist_x, y=hist_ga,
-            mode="lines+markers", name="GA ICAE (%)",
-            line=dict(color="#C00000", width=3),
-            marker=dict(size=8, color="#C00000"),
-        ))
-        # Prévision (pointillés)
-        fcst_ga = [ga_vals[forecast_start_idx - 1]] + list(ga_vals[forecast_start_idx:]) if forecast_start_idx > 0 else list(ga_vals[forecast_start_idx:])
-        fcst_x = trimestres[max(0, forecast_start_idx - 1):]
-        fig.add_trace(go.Scatter(
-            x=fcst_x, y=fcst_ga,
-            mode="lines+markers", name="GA ICAE (proj.)",
-            line=dict(color="#C00000", width=3, dash="dot"),
-            marker=dict(size=8, color="#C00000", symbol="diamond"),
-        ))
+            x=x, y=contrib[c], name=nom_serie(c), hovertemplate="%{y:,.2f}",
+            marker=dict(color=couleur_serie(c), opacity=np.where(prevu, 0.55, 1.0),
+                        pattern=dict(shape=np.where(prevu, "/", "")),
+                        line=dict(color="white", width=1 if len(x) <= 60 else 0))))
+    total = np.asarray(total, dtype=float)
+    if idx_prevu is not None and prevu.any():
+        k = max(idx_prevu, 1)
+        fig.add_trace(_ligne(x[:k], total[:k], nom_total, ENCRE, mode="lines+markers"))
+        fig.add_trace(_ligne(x[k - 1:], total[k - 1:], f"{nom_total} — {suffixe}", ENCRE,
+                             mode="lines+markers", tirets="dot"))
     else:
-        fig.add_trace(go.Scatter(
-            x=trimestres, y=ga_vals,
-            mode="lines+markers", name="GA ICAE (%)",
-            line=dict(color="#C00000", width=3),
-            marker=dict(size=8, color="#C00000"),
-        ))
+        fig.add_trace(_ligne(x, total, nom_total, ENCRE,
+                             mode="lines+markers" if len(x) <= 60 else "lines"))
+    fig.update_layout(barmode="relative")
+    return _mise_en_page(fig, titre, unite, categorie=categorie)
 
-    fig.update_layout(
-        barmode="relative",
-        title=dict(text=title, font=dict(size=14)),
-        xaxis_title="Trimestre",
-        yaxis_title="Contribution / GA (%)",
-        template="plotly_white",
-        hovermode="x unified",
-        legend=dict(
-            orientation="h", yanchor="bottom", y=-0.25,
-            xanchor="center", x=0.5, font=dict(size=10),
-        ),
-        margin=dict(l=60, r=30, t=50, b=80),
-    )
-    return fig
+
+def chart_ga_pays(x, ga: pd.DataFrame, total, titre: str) -> go.Figure:
+    """GA de chaque pays et GA de la CEMAC."""
+    fig = go.Figure()
+    for c in ga.columns:
+        fig.add_trace(_ligne(list(x), ga[c], nom_serie(c), couleur_serie(c)))
+    fig.add_trace(_ligne(list(x), total, "CEMAC", ENCRE, largeur=3, mode="lines+markers"))
+    return _mise_en_page(fig, titre, "%", categorie=True)
+
+
+def chart_previsions(dates_hist, hist, dates_prev, previsions: dict, retenue, titre) -> go.Figure:
+    """Historique et prévisions ; seule la méthode retenue est mise en avant."""
+    fig = go.Figure(_ligne(dates_hist, hist, "Observé", ENCRE))
+    hist = pd.Series(np.asarray(hist, dtype=float), index=pd.Index(dates_hist)).dropna()
+    x = [hist.index[-1], *dates_prev]
+    for m, v in previsions.items():
+        if m != retenue:
+            fig.add_trace(_ligne(x, [hist.iloc[-1], *v], m, "#9c9c9c", largeur=1, tirets="dot"))
+    if retenue in previsions:
+        fig.add_trace(_ligne(x, [hist.iloc[-1], *previsions[retenue]], f"{retenue} (retenue)",
+                             COULEURS[1], largeur=3, mode="lines+markers"))
+    return _mise_en_page(fig, titre, "Valeur")
+
+
+def _trim(idx) -> list:
+    return [label_trimestre(p) for p in idx]
+
+
+def chart_nowcast(pib: pd.Series, modeles: dict, titre: str) -> go.Figure:
+    """PIB observé, et estimation de chaque modèle y compris après le dernier PIB."""
+    fig = go.Figure()
+    tous = sorted(set(pib.index).union(*(m["forecast"].index for m in modeles.values())))
+    fig.add_trace(_ligne(_trim(tous), pib.reindex(tous), "PIB observé", ENCRE, largeur=3))
+    for nom, m in modeles.items():
+        fc = m["forecast"].reindex(tous)
+        fig.add_trace(_ligne(_trim(tous), fc, nom, COULEURS_MODELES[nom], mode="lines"))
+    _zone_estimee(fig, tous, pib.dropna().index[-1])
+    return _mise_en_page(fig, titre, "PIB", categorie=True)
+
+
+def chart_ga_nowcast(pib: pd.Series, modeles: dict, titre: str) -> go.Figure:
+    """GA du PIB observé, puis du PIB prolongé par chaque modèle."""
+    fig = go.Figure()
+    pib = pib.dropna()
+    prol = {n: serie_prolongee(pib, m["forecast"]) for n, m in modeles.items()}
+    tous = sorted(set().union(*(s.index for s in prol.values())))
+    ga = (pib / pib.shift(4) - 1) * 100
+    fig.add_trace(_ligne(_trim(tous), ga.reindex(tous), "PIB observé", ENCRE, largeur=3))
+    for nom, s in prol.items():
+        g = ((s / s.shift(4) - 1) * 100).reindex(tous)
+        g[[p < pib.index[-1] for p in tous]] = np.nan      # raccord au dernier point observé
+        fig.add_trace(_ligne(_trim(tous), g, nom, COULEURS_MODELES[nom], mode="lines+markers"))
+    _zone_estimee(fig, tous, pib.index[-1])
+    return _mise_en_page(fig, titre, "%", categorie=True)
+
+
+def _zone_estimee(fig, tous, dernier) -> None:
+    n = sum(p > dernier for p in tous)
+    if n:
+        fig.add_vrect(x0=len(tous) - n - 0.5, x1=len(tous) - 0.5, fillcolor="#666666",
+                      opacity=0.08, line_width=0, annotation_text="Estimé",
+                      annotation_position="top left")

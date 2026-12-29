@@ -1,820 +1,281 @@
-"""Module 5 — Rapports Word (Note ICAE + Note Nowcast)."""
-import random
-import streamlit as st
+"""Module 5 — Notes Word (ICAE et Nowcast)."""
+import io
+from datetime import datetime
+
 import pandas as pd
-import numpy as np
-from pathlib import Path
+import streamlit as st
 
-from config import COUNTRY_CODES, COUNTRY_NAMES, LOGO_PATH
+from config import LOGO_PATH, du_pays, etiquette_pays, nom_pays
+from core.icae_engine import calculer_pays
+from core.nowcast_engine import serie_prolongee
+from core.periodes import label_trimestre, parse_trimestre
+from core.redaction import fr, texte_evolution, texte_perspectives
+from io_utils.excel_reader import detecter_pays, noms_feuilles
+from io_utils.export_pib import meilleur_modele
 from io_utils.word_report import generate_note_icae, generate_note_nowcast
-from ui.charts import chart_quarterly_contrib_ga, fig_to_png_bytes
-from ui.components import download_button
+from ui.acces import acces_cemac, pays_autorises
+from ui.charts import chart_contributions, chart_ga_nowcast
+from ui.components import MIME_DOCX, telecharger
+from ui.etat import dossiers, empreinte, fixer_pays, lire, premier_trimestre_prevu
+from ui.figures_word import figure_contributions, figure_nowcast
+
+figure_note = st.cache_data(show_spinner=False, max_entries=32)(figure_contributions)
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# Synonymes des 4 secteurs (variété dans les rapports)
-# ─────────────────────────────────────────────────────────────────────────
-SECTOR_SYNONYMS = {
-    "Produits de base": [
-        "le secteur des produits de base",
-        "les activités extractives et primaires",
-        "le secteur primaire (pétrole, mines, agriculture)",
-        "les industries extractives et produits de base",
-        "le segment des matières premières",
-    ],
-    "Demande privée": [
-        "la demande privée",
-        "le secteur de la consommation et de l'investissement privés",
-        "les activités liées à la demande intérieure privée",
-        "le commerce et la demande des ménages",
-        "la consommation privée et le BTP",
-    ],
-    "Secteur public": [
-        "le secteur public",
-        "les dépenses et activités publiques",
-        "la demande publique",
-        "les administrations publiques",
-        "le secteur gouvernemental",
-    ],
-    "Financement du secteur privé": [
-        "le financement du secteur privé",
-        "le crédit à l'économie",
-        "les conditions de financement de l'économie",
-        "le secteur monétaire et financier",
-        "le crédit bancaire au secteur privé",
-    ],
-}
+# ══════════════════════════════════════════════════════════════════════════
+#  Sources de la note ICAE : {entite, q, contrib, prevu, version}
+# ══════════════════════════════════════════════════════════════════════════
+def _de_calcul(pays, calcul, prevu, version) -> dict:
+    return dict(entite=pays, q=calcul["quarterly"], prevu=prevu, version=version,
+                contrib=calcul["contrib_trim"].drop(columns="trimestre"))
 
 
-def _sector_synonym(sector_name: str) -> str:
-    """Retourne un synonyme aléatoire du nom de secteur."""
-    synonyms = SECTOR_SYNONYMS.get(sector_name)
-    if synonyms:
-        return random.choice(synonyms)
-    return sector_name
-
-
-# ── Détection de scénario ─────────────────────────────────────────────────
-def detect_scenario(ga_trim_series: pd.Series, idx_recent: int,
-                    idx_persp: int | None = None) -> dict:
-    """
-    Détecte le scénario conjoncturel à partir des GA trimestriels.
-    idx_recent : position dans la série COMPLÈTE (y compris NaN).
-    On utilise les positions originales pour accéder aux valeurs.
-    """
-    full = ga_trim_series.reset_index(drop=True)
-    n = len(full)
-
-    def _val(pos):
-        if 0 <= pos < n:
-            v = full.iloc[pos]
-            return round(float(v), 1) if pd.notna(v) else None
+def depuis_session() -> dict | None:
+    choix = {p: "pays" for p in dossiers()}
+    if acces_cemac() and "cemac" in st.session_state:
+        choix["CEMAC"] = "cemac"
+    if not choix:
+        st.info("Aucun résultat pour le moment. Calculez l'ICAE d'un pays dans le **Module 1**"
+                + (" ou l'agrégat dans le **Module 4**" if acces_cemac() else "")
+                + ", ou importez un fichier.")
         return None
+    e = st.selectbox("Pays ou zone", list(choix), format_func=etiquette_pays, key="m5_entite")
+    if e != "CEMAC":
+        d = dossiers()[e]
+        return _de_calcul(e, d["calcul"], premier_trimestre_prevu(d), f"s{d['version']}")
+    r = st.session_state["cemac"]
+    if len(r["poids"]) < 6:
+        st.warning("Cet agrégat ne porte que sur : " + ", ".join(map(nom_pays, r["poids"])) + ".")
+    if any(p in dossiers() and dossiers()[p]["version"] != v for p, v in r["versions"].items()):
+        st.warning("⚠️ L'ICAE d'un pays a été recalculé depuis cet agrégat. Relancez le Module 4 pour "
+                   "mettre la note à jour.")
+    q = r["trimestriel"].rename(columns={"Trimestre": "trimestre", "ICAE_CEMAC": "icae_trim"})
+    return dict(entite=e, q=q, contrib=r["contrib_trim"], prevu=r["premier_prevu"],
+                version=f"c{r['version']}")
 
-    current = _val(idx_recent)
-    if current is None:
-        return {"scenario": "inconnu", "label": "évolution indéterminée",
-                "verbe_evo": "évolué", "verbe_persp": "évoluer",
-                "ga_current": None, "ga_previous_q": None,
-                "ga_year_ago": None, "ga_persp": None}
 
-    prev_q = _val(idx_recent - 1)
-    year_ago = _val(idx_recent - 4)
+def _colonne(df, *motifs):
+    return next((c for c in df.columns for m in motifs
+                 if str(c).lower().strip().replace(" ", "_").startswith(m)), None)
 
-    info = {
-        "ga_current": current,
-        "ga_previous_q": prev_q,
-        "ga_year_ago": year_ago,
-    }
 
-    info["ga_persp"] = _val(idx_persp) if idx_persp is not None else None
+def _table_trimestrielle(contenu: bytes) -> tuple:
+    """(table trimestrielle, contributions ou None) d'un fichier libre."""
+    feuilles = pd.read_excel(io.BytesIO(contenu), sheet_name=None, engine="openpyxl")
+    q = contrib = None
+    for df in feuilles.values():
+        ct, cga, cic = (_colonne(df, "trim"), _colonne(df, "ga"), _colonne(df, "icae"))
+        if q is None and ct is not None and (cga is not None or cic is not None):
+            t = pd.DataFrame({"p": [parse_trimestre(v) for v in df[ct]]})
+            for nom, c in (("GA_Trim", cga), ("icae_trim", cic), ("GT_Trim", _colonne(df, "gt"))):
+                if c is not None:
+                    t[nom] = pd.to_numeric(df[c], errors="coerce").values
+            q = t.dropna(subset=["p"]).drop_duplicates("p").set_index("p").sort_index()
+    if q is None:
+        raise ValueError("aucune feuille ne contient une colonne « Trimestre » et une colonne "
+                         "« GA_Trim » ou « ICAE_Trim »")
+    if q.empty:
+        raise ValueError("les trimestres ne sont pas reconnus (écritures acceptées : 2024T1, "
+                         "2024-T1, T1 2024)")
+    q = q.reindex(pd.period_range(q.index[0], q.index[-1], freq="Q"))
+    if "icae_trim" in q:
+        for col, k in (("GA_Trim", 4), ("GT_Trim", 1)):
+            if col not in q:
+                q[col] = (q["icae_trim"] / q["icae_trim"].shift(k) - 1) * 100
+    for nom, df in feuilles.items():
+        ct = _colonne(df, "trim")
+        if "contrib" in nom.lower() and ct is not None:
+            c = df.drop(columns=ct).apply(pd.to_numeric, errors="coerce").dropna(axis=1, how="all")
+            c.index = [parse_trimestre(v) for v in df[ct]]
+            contrib = c[~c.index.isna() & ~c.index.duplicated()].reindex(q.index)
+            contrib = contrib.reset_index(drop=True)
+            break
+    q.insert(0, "trimestre", [label_trimestre(p) for p in q.index])
+    q["complet"] = True
+    return q.reset_index(drop=True), contrib
 
-    if current > 0 and prev_q is not None and prev_q < 0:
-        info.update(scenario="reprise", label="une reprise de la croissance",
-                    verbe_evo="repris", verbe_persp="se consolider",
-                    accroche_adj="rebondi")
-    elif current < 0 and prev_q is not None and prev_q > 0:
-        info.update(scenario="retournement", label="un retournement à la baisse",
-                    verbe_evo="basculé en zone négative",
-                    verbe_persp="se redresser", accroche_adj="reculé")
-    elif current < 0:
-        if prev_q is not None and current < prev_q:
-            info.update(scenario="contraction_aggravee",
-                        label="un approfondissement de la contraction",
-                        verbe_evo="poursuivi son repli",
-                        verbe_persp="se stabiliser",
-                        accroche_adj="poursuivi son repli")
-        else:
-            info.update(scenario="contraction",
-                        label="une contraction de l'activité",
-                        verbe_evo="reculé", verbe_persp="se redresser",
-                        accroche_adj="reculé")
-    elif prev_q is not None and current > prev_q and (year_ago is None or current > year_ago):
-        info.update(scenario="acceleration",
-                    label="une accélération de la croissance",
-                    verbe_evo="accéléré", verbe_persp="s'accélérer",
-                    accroche_adj="accéléré")
-    elif prev_q is not None and current < prev_q:
-        info.update(scenario="ralentissement",
-                    label="un ralentissement de la croissance",
-                    verbe_evo="ralenti", verbe_persp="se modérer",
-                    accroche_adj="ralenti")
+
+def depuis_fichier() -> dict | None:
+    st.caption("Classeur ICAE d'un pays, y compris un classeur exporté par l'application ; ou "
+               "tableau avec une colonne Trimestre (2024T1) et une colonne GA_Trim (%). "
+               "ICAE_Trim, GT_Trim et une feuille Contributions sont facultatifs.")
+    f = st.file_uploader("Fichier (.xlsx)", type=["xlsx"], key="m5_upload")
+    if f is None:
+        return None
+    contenu = f.getvalue()
+    k = empreinte(contenu)
+    try:
+        feuilles = noms_feuilles(contenu)
+        if {"Codification", "Donnees_calcul"} <= set(feuilles):
+            lu = lire(contenu, f.name)
+            pays = fixer_pays(lu["pays"], f"m5_{k}")
+            calcul = calculer_pays(lu["donnees"], lu["codification"], lu["base_year"],
+                                   lu["sigma_mode"])
+            return _de_calcul(pays, calcul, None, f"f{k}")
+        q, contrib = _table_trimestrielle(contenu)
+    except ValueError as e:
+        st.error(f"❌ Lecture impossible : {e}")
+        return None
+    entites = pays_autorises() + ["CEMAC"] * acces_cemac()
+    lu = "CEMAC" if "CEMAC" in f.name.upper() else detecter_pays(f.name)[0]
+    e = st.selectbox("Pays ou zone du fichier", entites, key=f"m5_ent_{k}",
+                     index=entites.index(lu) if lu in entites else None,
+                     format_func=etiquette_pays, placeholder="Choisissez")
+    if e is None:
+        return None
+    return dict(entite=e, q=q, contrib=contrib, prevu=None, version=f"f{k}")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  Note ICAE
+# ══════════════════════════════════════════════════════════════════════════
+def zone(libelle: str, cle: str, defaut: str, hauteur=100) -> str:
+    """Zone de texte dont la saisie est conservée quand on change de page."""
+    memoire = st.session_state.setdefault("textes_notes", {})
+    memoire[cle] = st.text_area(libelle, memoire.get(cle, defaut), height=hauteur, key=cle)
+    return memoire[cle]
+
+
+def section(s: dict, titre: str, texte: dict, i: int, prefixe: str) -> dict:
+    """Graphique et textes d'une section. i : position du trimestre commenté."""
+    st.header(titre)
+    q, contrib = s["q"], s["contrib"]
+    trims = q["trimestre"].tolist()
+    gauche, droite = st.columns(2)
+    with gauche:
+        premiers = [t for t, g in zip(trims[:i + 1], q["GA_Trim"]) if pd.notna(g)]
+        debut = st.selectbox("Le graphique commence au", premiers, max(0, len(premiers) - 8),
+                             key=f"{prefixe}_debut")
+        a = trims.index(debut)
+        noms, ga = trims[a:i + 1], q["GA_Trim"].iloc[a:i + 1]
+        c = contrib.iloc[a:i + 1].reset_index(drop=True) if contrib is not None else None
+        k = noms.index(s["prevu"]) if s["prevu"] in noms else None
+        parts = "pays" if s["entite"] == "CEMAC" else "secteurs"
+        st.plotly_chart(chart_contributions(
+            noms, c if c is not None else pd.DataFrame(), ga, "", "GA de l'ICAE (%)", idx_prevu=k,
+            categorie=True, suffixe="perspectives"), width="stretch", key=f"{prefixe}_g")
+        if c is None:
+            st.caption("Le fichier ne contient pas de contributions : seul le glissement annuel est "
+                       "tracé.")
+        cols = [x for x in ("trimestre", "icae_trim", "GA_Trim", "GT_Trim") if x in q]
+        st.dataframe(q.iloc[a:i + 1][cols].rename(columns={
+            "trimestre": "Trimestre", "icae_trim": "ICAE", "GA_Trim": "GA (%)",
+            "GT_Trim": "GT (%)"}).iloc[::-1], width="stretch", hide_index=True)
+    with droite:
+        accroche = zone("Accroche", f"{prefixe}_acc", texte["accroche"], 70)
+        paras = [zone(f"Paragraphe {n}", f"{prefixe}_p{n}", p)
+                 for n, p in enumerate(texte["paragraphes"], start=1)]
+        paras.append(zone("Complément de l'analyste (facultatif)", f"{prefixe}_plus", "", 120))
+    legende = f"Glissement annuel de l'ICAE {du_pays(s['entite'])}" + (
+        f" et contributions des {parts}" if c is not None else "")
+    return dict(accroche=accroche, paragraphes=paras, legende=legende,
+                figure=(noms, c, ga.tolist(), k))
+
+
+def note_icae() -> None:
+    source = st.radio("Source des données", ["Résultats de l'application", "Importer un fichier"],
+                      horizontal=True, key="m5_source")
+    s = depuis_session() if source == "Résultats de l'application" else depuis_fichier()
+    if s is None:
+        return
+    q = s["q"]
+    trims = q["trimestre"].tolist()
+    valides = [t for t, g, ok in zip(trims, q["GA_Trim"], q["complet"]) if pd.notna(g) and ok]
+    partiels = [t for t, g, ok in zip(trims, q["GA_Trim"], q["complet"]) if pd.notna(g) and not ok]
+    if not valides:
+        st.error("Aucun trimestre complet n'a de glissement annuel : il faut au moins cinq "
+                 "trimestres d'indice.")
+        return
+    if s["prevu"] in valides and valides.index(s["prevu"]) > 0:
+        defaut = valides.index(s["prevu"]) - 1        # dernier trimestre entièrement observé
     else:
-        info.update(scenario="croissance_stable",
-                    label="une croissance stable",
-                    verbe_evo="crû", verbe_persp="se maintenir",
-                    accroche_adj="progressé")
+        defaut = max(0, len(valides) - 2) if s["prevu"] is None else len(valides) - 1
+    st.subheader("Trimestres commentés")
+    cle = f"m5_{s['entite']}_{s['version']}"
+    c1, c2 = st.columns(2)
+    recent = c1.selectbox("Évolution récente", valides, defaut, key=f"{cle}_recent")
+    suivants = [t for t in valides + partiels if trims.index(t) > trims.index(recent)]
+    sans = "Sans perspectives"
+    persp = c2.selectbox("Perspectives", suivants + [sans], 0, key=f"{cle}_persp_{recent}")
+    if partiels:
+        st.caption("Trimestre incomplet, donc provisoire : " + ", ".join(partiels))
+    if not suivants:
+        st.info("Aucun trimestre n'est disponible après celui-ci. Prolongez les séries dans le "
+                "**Module 2** pour écrire des perspectives.")
+    i = trims.index(recent)
+    if s["prevu"] and recent >= s["prevu"]:
+        st.warning(f"⚠️ {recent} repose en partie sur des prévisions.")
+    t1 = texte_evolution(s["entite"], q, s["contrib"], i)
+    st.info(f"🎯 **Situation détectée** : {t1['libelle']} — GA de {fr(q['GA_Trim'].iloc[i])} % au "
+            f"{recent}")
+    ev = section(s, f"1. Évolution récente — {recent}", t1, i, f"{cle}_{recent}")
+    pe = None
+    if persp != sans:
+        j = trims.index(persp)
+        prevu = s["prevu"] is not None and persp >= s["prevu"]
+        if not prevu and source == "Résultats de l'application":
+            st.info(f"Les données de {persp} viennent du classeur, et non d'une prévision du "
+                    "Module 2.")
+        t2 = texte_perspectives(s["entite"], q, s["contrib"], i, j, prevu)
+        pe = section({**s, "prevu": s["prevu"] or persp}, f"2. Perspectives — {persp}", t2, j,
+                     f"{cle}_{recent}_{persp}")
 
-    return info
+    st.header("Document Word")
+    st.caption("Relisez les textes : ils décrivent les chiffres, pas les causes. Le document "
+               "contient les graphiques affichés ci-dessus.")
 
+    def fabriquer():
+        for x in filter(None, (ev, pe)):
+            x["image"] = figure_note(*x["figure"])
+        return generate_note_icae(s["entite"], recent, ev, pe, LOGO_PATH)
 
-SCENARIO_TEMPLATES = {
-    "acceleration": {
-        "accroche": "Le rythme de progression des activités économiques a accéléré",
-        "p1": (
-            "a renforcé sa dynamique de croissance. L'ICAE s'est accru "
-            "de {ga_current} % en glissement annuel, après {ga_previous_q} % "
-            "au trimestre précédent, confirmant une tendance haussière."
-        ),
-    },
-    "ralentissement": {
-        "accroche": "Le rythme de progression des activités économiques a ralenti",
-        "p1": (
-            "a vu son rythme de croissance se modérer. L'ICAE a progressé "
-            "de {ga_current} % en glissement annuel, après {ga_previous_q} % "
-            "au trimestre précédent, reflétant un essoufflement de la dynamique."
-        ),
-    },
-    "reprise": {
-        "accroche": "Les activités économiques ont rebondi",
-        "p1": (
-            "a renoué avec la croissance. L'ICAE s'est accru "
-            "de {ga_current} % en glissement annuel, après une contraction "
-            "de {ga_previous_q} % au trimestre précédent, signalant une reprise."
-        ),
-    },
-    "retournement": {
-        "accroche": "Les activités économiques ont basculé en zone de contraction",
-        "p1": (
-            "a vu son activité se retourner. L'ICAE s'est replié "
-            "de {ga_current} % en glissement annuel, après une croissance "
-            "de {ga_previous_q} % au trimestre précédent."
-        ),
-    },
-    "contraction": {
-        "accroche": "Les activités économiques poursuivent leur contraction",
-        "p1": (
-            "reste en zone de contraction. L'ICAE a reculé "
-            "de {ga_current} % en glissement annuel, après {ga_previous_q} % "
-            "au trimestre précédent."
-        ),
-    },
-    "contraction_aggravee": {
-        "accroche": "La contraction des activités économiques s'est approfondie",
-        "p1": (
-            "voit sa contraction s'aggraver. L'ICAE a chuté "
-            "de {ga_current} % en glissement annuel, après {ga_previous_q} % "
-            "au trimestre précédent."
-        ),
-    },
-    "croissance_stable": {
-        "accroche": "La croissance des activités économiques s'est maintenue",
-        "p1": (
-            "a maintenu un rythme de croissance stable. L'ICAE a progressé "
-            "de {ga_current} % en glissement annuel, après {ga_previous_q} % "
-            "au trimestre précédent."
-        ),
-    },
-}
+    telecharger("📥 Télécharger la Note ICAE (Word)", f"Note_ICAE_{s['entite']}_{recent}.docx",
+                fabriquer, "m5_icae", (cle, repr(ev), repr(pe)), MIME_DOCX)
 
 
-def _identify_drivers(contrib_row: pd.Series) -> tuple[list, list]:
-    """Identifie les secteurs moteurs (+) et freineurs (-)."""
-    drivers, drags = [], []
-    for sect, val in contrib_row.items():
-        if sect in ("trimestre", "Date", "_quarter"):
-            continue
-        if pd.isna(val):
-            continue
-        if val > 0.01:
-            drivers.append((sect, round(float(val), 2)))
-        elif val < -0.01:
-            drags.append((sect, round(float(val), 2)))
-    drivers.sort(key=lambda x: x[1], reverse=True)
-    drags.sort(key=lambda x: x[1])
-    return drivers, drags
+# ══════════════════════════════════════════════════════════════════════════
+#  Note Nowcast
+# ══════════════════════════════════════════════════════════════════════════
+def note_nowcast() -> None:
+    tous = {p: n for p, n in st.session_state.get("nowcast", {}).items() if p in pays_autorises()}
+    if not tous:
+        st.info("Aucun nowcast pour le moment. Lancez d'abord le **Module 3**.")
+        return
+    choisis = st.multiselect("Pays de la note", list(tous), list(tous), format_func=etiquette_pays,
+                             key="m5_nc_pays_" + "_".join(tous))
+    if not choisis:
+        st.warning("Choisissez au moins un pays.")
+        return
+    tous = {p: tous[p] for p in choisis}
+    perf, best = {}, {}
+    for p, nc in tous.items():
+        best[p] = meilleur_modele(nc["modeles"])
+        perf[p] = pd.DataFrame([{
+            "Modèle": m, "RMSE (validation)": r["metrics"]["out_sample"]["rmse"],
+            "MAE (validation)": r["metrics"]["out_sample"]["mae"],
+            "MAPE % (validation)": r["metrics"]["out_sample"]["mape"],
+            "Corrélation": r["correlation"]} for m, r in nc["modeles"].items()])
+        st.subheader(nom_pays(p))
+        pib = nc["pib"].dropna()
+        s = serie_prolongee(pib, nc["modeles"][best[p]]["forecast"])
+        if s.index[-1] <= pib.index[-1]:
+            st.warning("Aucun trimestre n'est estimé après le dernier PIB connu : la note ne "
+                       "contiendra que l'évaluation des modèles.")
+        st.plotly_chart(chart_ga_nowcast(pib, nc["modeles"], ""), width="stretch",
+                        key=f"m5_nc_{p}")
+        st.dataframe(perf[p].round(3), width="stretch", hide_index=True)
+        st.caption(f"Modèle retenu dans la note : **{best[p]}** (RMSE de validation le plus faible).")
+    telecharger("📥 Télécharger la Note Nowcast (Word)",
+                f"Note_Nowcast_{datetime.now():%Y-%m-%d}.docx",
+                lambda: generate_note_nowcast(
+                    tous, {p: figure_nowcast(n["pib"], n["modeles"]) for p, n in tous.items()},
+                    best, perf, LOGO_PATH), "m5_nowcast",
+                tuple((p, n["version"]) for p, n in tous.items()), MIME_DOCX)
 
 
-def _build_sector_commentary(drivers, drags) -> str:
-    """Construit un paragraphe décrivant les contributions sectorielles."""
-    parts = []
-    if drivers:
-        names = [_sector_synonym(d[0]) for d in drivers]
-        contribs = [f"+{d[1]} %" for d in drivers]
-        if len(names) == 1:
-            parts.append(f"Cette évolution a été principalement tirée par "
-                         f"{names[0]} ({contribs[0]})")
-        else:
-            parts.append(f"Cette évolution a été principalement tirée par "
-                         f"{', '.join(names[:-1])} et {names[-1]} "
-                         f"({', '.join(contribs)})")
-    if drags:
-        names = [_sector_synonym(d[0]) for d in drags]
-        contribs = [f"{d[1]} %" for d in drags]
-        if parts:
-            if len(names) == 1:
-                parts.append(f", tandis que {names[0]} ({contribs[0]}) "
-                             f"a pesé sur la dynamique.")
-            else:
-                parts.append(f", tandis que {', '.join(names[:-1])} et "
-                             f"{names[-1]} ({', '.join(contribs)}) "
-                             f"ont freiné l'activité.")
-        else:
-            parts.append(f"L'activité a été pénalisée par "
-                         f"{', '.join(names)} ({', '.join(contribs)}).")
-    if not parts:
-        return "Les contributions sectorielles sont restées proches de zéro."
-    return "".join(parts) + ("." if not parts[-1].endswith(".") else "")
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# Interface principale
-# ════════════════════════════════════════════════════════════════════════════
 st.title("📋 Module 5 — Rapports")
-
-report_type = st.radio(
-    "Type de rapport",
-    ["Note ICAE (CEMAC ou Pays)", "Note Nowcast"],
-    horizontal=True, key="report_type",
-)
-
-# ════════════════════════════════════════════════════════════════════════════
-# NOTE ICAE
-# ════════════════════════════════════════════════════════════════════════════
-if report_type == "Note ICAE (CEMAC ou Pays)":
-    st.header("Note ICAE — Rédaction assistée")
-
-    # ── Source des données ────────────────────────────────────────────────
-    data_source = st.radio(
-        "Source des données trimestrielles",
-        ["Données calculées dans l'application", "Importer un fichier externe"],
-        horizontal=True, key="report_data_source",
-    )
-
-    q_data = None
-    ct_data = None
-    ga_trim = None
-    entity_name = ""
-    entity = "XXX"
-    forecast_boundary = None
-
-    if data_source == "Importer un fichier externe":
-        st.warning(
-            "⚠️ **Format attendu du fichier Excel**\n\n"
-            "Le fichier doit contenir une feuille **`Resultats_Trim`** "
-            "(ou la première feuille sera utilisée) avec les colonnes :\n\n"
-            "| Colonne | Description | Exemple |\n"
-            "|---------|-------------|--------|\n"
-            "| `Trimestre` | Label du trimestre | 2024T1 |\n"
-            "| `ICAE_Trim` | ICAE trimestriel moyen | 102.5 |\n"
-            "| `GA_Trim` | Glissement annuel (%) | 3.2 |\n"
-            "| `GT_Trim` | Glissement trimestriel (%) | 0.8 |\n\n"
-            "**Optionnel** — une feuille **`Contributions`** avec :\n"
-            "- `Trimestre` + une colonne par secteur "
-            "(Produits de base, Demande privée, Secteur public, "
-            "Financement du secteur privé)\n"
-            "- Les valeurs doivent être en % (contributions décomposant le GA)."
-        )
-        uploaded_report = st.file_uploader(
-            "Fichier de données trimestrielles (.xlsx)", type=["xlsx"],
-            key="report_upload",
-        )
-        if uploaded_report is None:
-            st.info("Veuillez charger un fichier pour continuer.")
-            st.stop()
-
-        entity_name = st.text_input(
-            "Nom de l'entité (pays ou zone)", value="Pays",
-            key="report_entity_name_input",
-        )
-        entity = entity_name.replace(" ", "_")[:10]
-
-        try:
-            xls = pd.ExcelFile(uploaded_report)
-            sheets = xls.sheet_names
-            target_sheet = sheets[0]
-            for s in sheets:
-                if "result" in s.lower() or "trim" in s.lower():
-                    target_sheet = s
-                    break
-
-            q_data = pd.read_excel(uploaded_report, sheet_name=target_sheet)
-            uploaded_report.seek(0)
-
-            rename_map = {}
-            for c in q_data.columns:
-                cl = str(c).lower().strip().replace(" ", "_")
-                if "trimestre" in cl or cl == "trim":
-                    rename_map[c] = "trimestre"
-                elif "icae" in cl and "trim" in cl:
-                    rename_map[c] = "icae_trim"
-                elif cl.startswith("ga"):
-                    rename_map[c] = "GA_Trim"
-                elif cl.startswith("gt"):
-                    rename_map[c] = "GT_Trim"
-            q_data = q_data.rename(columns=rename_map)
-
-            required_cols = ["trimestre", "GA_Trim"]
-            missing_cols = [c for c in required_cols if c not in q_data.columns]
-            if missing_cols:
-                st.error(
-                    f"Colonnes manquantes : {', '.join(missing_cols)}. "
-                    "Vérifiez la structure du fichier."
-                )
-                st.stop()
-
-            ct_data = None
-            for s in sheets:
-                if "contrib" in s.lower():
-                    ct_data = pd.read_excel(uploaded_report, sheet_name=s)
-                    uploaded_report.seek(0)
-                    for c in ct_data.columns:
-                        if "trim" in str(c).lower():
-                            ct_data = ct_data.rename(columns={c: "trimestre"})
-                            break
-                    break
-
-            ga_trim = q_data["GA_Trim"]
-            st.success(f"✅ {len(q_data)} trimestres chargés.")
-        except Exception as e:
-            st.error(f"Erreur de lecture du fichier : {e}")
-            st.stop()
-
-    else:
-        # ── Sélection entité ──────────────────────────────────────────────
-        entity_options = ["CEMAC"] + COUNTRY_CODES
-        entity = st.selectbox("Entité", entity_options, key="report_entity")
-        entity_name = ("LA CEMAC" if entity == "CEMAC"
-                       else COUNTRY_NAMES.get(entity, entity))
-
-        if entity == "CEMAC":
-            if "cemac_quarterly" in st.session_state:
-                q_data = st.session_state["cemac_quarterly"]
-                # Harmoniser le nom de la colonne trimestre (CEMAC utilise "Trimestre")
-                if "Trimestre" in q_data.columns and "trimestre" not in q_data.columns:
-                    q_data = q_data.rename(columns={"Trimestre": "trimestre"})
-                # S'assurer que GA_Trim existe
-                if "GA_Trim" not in q_data.columns and "ICAE_CEMAC" in q_data.columns:
-                    q_data["GA_Trim"] = (
-                        q_data["ICAE_CEMAC"] / q_data["ICAE_CEMAC"].shift(4) - 1
-                    ) * 100
-                if "GT_Trim" not in q_data.columns and "ICAE_CEMAC" in q_data.columns:
-                    q_data["GT_Trim"] = (
-                        q_data["ICAE_CEMAC"] / q_data["ICAE_CEMAC"].shift(1) - 1
-                    ) * 100
-                if "icae_trim" not in q_data.columns and "ICAE_CEMAC" in q_data.columns:
-                    q_data["icae_trim"] = q_data["ICAE_CEMAC"]
-                # Construire les contributions par pays comme proxy de contributions sectorielles
-                _poids_used = st.session_state.get("cemac_computed_poids", {})
-                if _poids_used:
-                    _cemac_ct_cols = []
-                    for code in COUNTRY_CODES:
-                        if code in q_data.columns:
-                            ga_pays = (q_data[code] / q_data[code].shift(4) - 1) * 100
-                            col_name = COUNTRY_NAMES.get(code, code)
-                            q_data[col_name] = ga_pays * _poids_used.get(code, 0)
-                            _cemac_ct_cols.append(col_name)
-                    if _cemac_ct_cols and ct_data is None:
-                        ct_data = q_data[["trimestre"] + _cemac_ct_cols].copy()
-            elif "cemac_result" in st.session_state:
-                st.info(
-                    "Les résultats CEMAC sont disponibles mais sans détail "
-                    "trimestriel complet. Relancez le Module 4 si nécessaire."
-                )
-        else:
-            q_data = (st.session_state.get("icae_quarterly") or {}).get(entity)
-            ct_data = (st.session_state.get("icae_contrib_trim") or {}).get(entity)
-
-        if q_data is None:
-            st.warning(
-                f"⚠️ Pas de données trimestrielles pour {entity_name}. "
-                "Calculez l'ICAE dans le Module 1 (ou 4 pour CEMAC) d'abord."
-            )
-            st.stop()
-
-        ga_trim = q_data["GA_Trim"]
-        forecast_boundary = (
-            st.session_state.get("icae_forecast_boundary") or {}
-        ).get(entity)
-
-    # Harmoniser le nom de la colonne trimestre pour toutes les sources
-    if "trimestre" not in q_data.columns:
-        for candidate in ["Trimestre", "quarter", "Quarter", "TRIMESTRE"]:
-            if candidate in q_data.columns:
-                q_data = q_data.rename(columns={candidate: "trimestre"})
-                break
-        else:
-            # Dernière tentative : construire la colonne trimestre
-            if q_data.index.dtype == "period[Q-DEC]":
-                q_data["trimestre"] = q_data.index.astype(str)
-            else:
-                st.error("Colonne 'trimestre' introuvable dans les données trimestrielles.")
-                st.stop()
-
-    # Construire les listes de trimestres disponibles
-    trimestres_list = q_data["trimestre"].astype(str).tolist()
-
-    # ── Choix des trimestres ──────────────────────────────────────────────
-    st.markdown("---")
-    st.subheader("🎯 Sélection des trimestres d'analyse")
-    st.caption("Choisissez le trimestre « évolution récente » (sera comparé au trimestre "
-               "précédent et au même trimestre de l'année précédente) et le trimestre "
-               "« perspectives à court terme ».")
-
-    # Filtrer les trimestres avec GA non-NaN pour les choix
-    valid_indices = [i for i, v in enumerate(ga_trim) if pd.notna(v)]
-    valid_trims = [trimestres_list[i] for i in valid_indices]
-
-    if len(valid_trims) < 2:
-        st.error("Pas assez de trimestres avec GA calculé pour l'analyse.")
-        st.stop()
-
-    # Defaults intelligents basés sur la frontière historique/prévision
-    default_recent_idx = max(0, len(valid_trims) - 2)
-    default_persp_idx = len(valid_trims) - 1
-    if forecast_boundary and forecast_boundary in valid_trims:
-        fb_pos = valid_trims.index(forecast_boundary)
-        default_recent_idx = max(0, fb_pos - 1)
-        default_persp_idx = fb_pos
-
-    col1, col2 = st.columns(2)
-    with col1:
-        trim_recent_label = st.selectbox(
-            "Trimestre — Évolution récente",
-            valid_trims,
-            index=default_recent_idx,
-            key="report_trim_recent",
-        )
-    with col2:
-        trim_persp_label = st.selectbox(
-            "Trimestre — Perspectives",
-            valid_trims,
-            index=default_persp_idx,
-            key="report_trim_persp",
-        )
-
-    idx_recent = trimestres_list.index(trim_recent_label)
-    idx_persp = trimestres_list.index(trim_persp_label)
-
-    # Extraire année et trimestre du label (ex: "2025Q4" ou "2025T4")
-    def _parse_trim_label(label):
-        s = label.upper().replace("Q", "T")
-        for sep in ["T"]:
-            if sep in s:
-                parts = s.split(sep)
-                return int(parts[0]), f"T{parts[1]}"
-        return 2025, "T4"
-
-    annee_recent, trim_recent = _parse_trim_label(trim_recent_label)
-    annee_persp, trim_persp = _parse_trim_label(trim_persp_label)
-
-    # ── Détection du scénario ─────────────────────────────────────────────
-    scenario_info = detect_scenario(ga_trim, idx_recent, idx_persp)
-    sc_key = scenario_info.get("scenario", "inconnu")
-    ga_c = scenario_info.get("ga_current", "X,X")
-    ga_pq = scenario_info.get("ga_previous_q", "Y,Y")
-    ga_ya = scenario_info.get("ga_year_ago", "Z,Z")
-    ga_persp = scenario_info.get("ga_persp", "W,W")
-
-    st.info(f"🎯 **Scénario détecté** : {scenario_info.get('label', '?')} "
-            f"| GA {trim_recent_label} = **{ga_c} %** "
-            f"| Trim. précédent = {ga_pq} %"
-            f"| Même trim. an-1 = {ga_ya} %")
-
-    # ── Contributions sectorielles pour les trimestres choisis ─────────────
-    drivers_recent, drags_recent = [], []
-    drivers_persp, drags_persp = [], []
-    if ct_data is not None and len(ct_data) > idx_recent:
-        row_recent = ct_data.iloc[idx_recent]
-        drivers_recent, drags_recent = _identify_drivers(row_recent)
-    if ct_data is not None and len(ct_data) > idx_persp:
-        row_persp = ct_data.iloc[idx_persp]
-        drivers_persp, drags_persp = _identify_drivers(row_persp)
-
-    # Noms des secteurs moteurs pour les templates
-    driver_names_str = ", ".join([_sector_synonym(d[0]) for d in drivers_recent]) if drivers_recent else "[les secteurs moteurs]"
-
-    # ══════════════════════════════════════════════════════════════════════
-    # Section 1 : Evolution récente
-    # ══════════════════════════════════════════════════════════════════════
-    st.header(f"📊 Section 1 — Evolution récente ({trim_recent_label})")
-
-    col_chart, col_text = st.columns([1, 1])
-
-    with col_chart:
-        st.subheader("Graphique — Contributions et GA")
-        st.caption("Définissez la période du graphique ci-dessous.")
-        # Sélection de la période du graphique
-        c1, c2 = st.columns(2)
-        with c1:
-            chart_start_evo = st.selectbox(
-                "Début", trimestres_list,
-                index=max(0, idx_recent - 7),
-                key="chart_evo_start",
-            )
-        with c2:
-            chart_end_evo = st.selectbox(
-                "Fin", trimestres_list,
-                index=idx_recent,
-                key="chart_evo_end",
-            )
-        i_start = trimestres_list.index(chart_start_evo)
-        i_end = trimestres_list.index(chart_end_evo) + 1
-
-        if ct_data is not None and len(ct_data) >= i_end:
-            sub_ct = ct_data.iloc[i_start:i_end].reset_index(drop=True)
-            sub_ga = ga_trim.iloc[i_start:i_end].reset_index(drop=True)
-            sub_trims = trimestres_list[i_start:i_end]
-
-            fig_evo = chart_quarterly_contrib_ga(
-                sub_ct, sub_ga, sub_trims,
-                title=f"ICAE {entity_name} — Contributions sectorielles et GA trimestriel (%)",
-            )
-            st.plotly_chart(fig_evo, use_container_width=True, key="fig_evo_chart")
-            st.session_state["_fig_evo"] = fig_evo
-        else:
-            st.warning("Contributions sectorielles trimestrielles non disponibles.")
-
-        # Tableau des valeurs
-        with st.expander("📋 Valeurs trimestrielles"):
-            display_df = q_data.iloc[i_start:i_end][
-                ["trimestre", "icae_trim", "GA_Trim", "GT_Trim"]
-            ].copy()
-            for c in ("icae_trim", "GA_Trim", "GT_Trim"):
-                display_df[c] = display_df[c].round(2)
-            st.dataframe(display_df, use_container_width=True, hide_index=True)
-
-    with col_text:
-        st.subheader("Texte — Évolution récente")
-
-        tpl = SCENARIO_TEMPLATES.get(sc_key, SCENARIO_TEMPLATES["croissance_stable"])
-
-        default_accroche = f"{tpl['accroche']} au {trim_recent} {annee_recent}."
-        accroche_evo = st.text_area(
-            "Accroche (sous-titre en gras)", value=default_accroche,
-            height=80, key="accroche_evo",
-        )
-
-        p1_scenario = tpl["p1"].format(ga_current=ga_c, ga_previous_q=ga_pq)
-        sector_commentary = _build_sector_commentary(drivers_recent, drags_recent)
-
-        ya_comparison = ""
-        if ga_ya is not None:
-            ya_comparison = (f" En comparaison avec le {trim_recent} {annee_recent - 1}, "
-                             f"où le GA était de {ga_ya} %, l'évolution témoigne de "
-                             f"{scenario_info.get('label', 'un changement de dynamique')}.")
-
-        default_paras = [
-            f"Au cours du {trim_recent} {annee_recent}, le secteur productif de "
-            f"{entity_name} {p1_scenario}{ya_comparison}",
-            sector_commentary,
-            f"La dynamique de croissance a ainsi été soutenue par {driver_names_str}.",
-        ]
-
-        paras_evo = []
-        for i, dp in enumerate(default_paras):
-            p = st.text_area(f"Paragraphe {i + 1}", value=dp, height=100,
-                             key=f"para_evo_{i}")
-            paras_evo.append(p)
-
-    st.markdown("---")
-
-    # ══════════════════════════════════════════════════════════════════════
-    # Section 2 : Perspectives à court terme
-    # ══════════════════════════════════════════════════════════════════════
-    st.header(f"🔮 Section 2 — Perspectives ({trim_persp_label})")
-
-    col_chart2, col_text2 = st.columns([1, 1])
-
-    with col_chart2:
-        st.subheader("Graphique — Avec projection")
-        st.caption("Même graphique que l'évolution récente, mais étendu "
-                   "au trimestre de perspective (pointillés).")
-        c3, c4 = st.columns(2)
-        with c3:
-            chart_start_persp = st.selectbox(
-                "Début", trimestres_list,
-                index=max(0, idx_persp - 7),
-                key="chart_persp_start",
-            )
-        with c4:
-            chart_end_persp = st.selectbox(
-                "Fin", trimestres_list,
-                index=min(len(trimestres_list) - 1, idx_persp),
-                key="chart_persp_end",
-            )
-        j_start = trimestres_list.index(chart_start_persp)
-        j_end = trimestres_list.index(chart_end_persp) + 1
-
-        if ct_data is not None and len(ct_data) >= j_end:
-            sub_ct2 = ct_data.iloc[j_start:j_end].reset_index(drop=True)
-            sub_ga2 = ga_trim.iloc[j_start:j_end].reset_index(drop=True)
-            sub_trims2 = trimestres_list[j_start:j_end]
-
-            # Déterminer l'index de début des pointillés (forecast)
-            # = position du trimestre perspective dans la sous-série
-            fcst_idx = idx_persp - j_start if idx_persp >= j_start else None
-
-            fig_persp = chart_quarterly_contrib_ga(
-                sub_ct2, sub_ga2, sub_trims2,
-                title=f"ICAE {entity_name} — Perspectives {trim_persp_label}",
-                forecast_start_idx=fcst_idx,
-            )
-            st.plotly_chart(fig_persp, use_container_width=True, key="fig_persp_chart")
-            st.session_state["_fig_persp"] = fig_persp
-        else:
-            st.warning("Pas de contributions pour la période de perspectives.")
-
-    with col_text2:
-        st.subheader("Texte — Perspectives")
-
-        driver_names_persp = ", ".join([_sector_synonym(d[0]) for d in drivers_persp]) if drivers_persp else "[les secteurs moteurs]"
-
-        if sc_key in ("ralentissement", "contraction", "contraction_aggravee",
-                      "retournement"):
-            persp_intro = (
-                f"Les indicateurs avancés suggèrent un redressement progressif "
-                f"de l'activité au {trim_persp} {annee_persp}, sous réserve d'une amélioration du contexte "
-                f"international et d'un maintien des prix des matières premières."
-            )
-        elif sc_key in ("acceleration", "reprise"):
-            persp_intro = (
-                f"La dynamique de croissance devrait se poursuivre au {trim_persp} {annee_persp}, "
-                f"soutenue par {driver_names_persp}. Toutefois, un ralentissement "
-                f"n'est pas exclu si les conditions extérieures se détériorent."
-            )
-        else:
-            persp_intro = (
-                f"Les projections indiquent un maintien du rythme de croissance "
-                f"actuel au {trim_persp} {annee_persp}, soutenu par {driver_names_persp}."
-            )
-
-        sector_commentary_persp = _build_sector_commentary(drivers_persp, drags_persp)
-
-        ga_persp_str = ga_persp if ga_persp is not None else "[X,X]"
-        default_persp = [
-            persp_intro,
-            sector_commentary_persp,
-            f"En synthèse, l'ICAE de {entity_name} devrait progresser de "
-            f"{ga_persp_str} % en GA au {trim_persp} {annee_persp} "
-            f"(après {ga_c} % au {trim_recent} {annee_recent})"
-            f"{f', contre {ga_ya} % au {trim_recent} {annee_recent - 1}' if ga_ya is not None else ''}.",
-        ]
-
-        accroche_persp = st.text_area(
-            "Accroche perspectives",
-            value=f"Le rythme de progression des activités économiques "
-                  f"devrait {scenario_info.get('verbe_persp', 'évoluer')} au "
-                  f"{trim_persp} {annee_persp}.",
-            height=80, key="accroche_persp",
-        )
-
-        paras_persp = []
-        for i, dp in enumerate(default_persp):
-            p = st.text_area(f"Paragraphe perspectives {i + 1}", value=dp,
-                             height=100, key=f"para_persp_{i}")
-            paras_persp.append(p)
-
-    st.markdown("---")
-
-    # ── Génération du document ────────────────────────────────────────────
-    st.header("📄 Génération du document Word")
-
-    if st.button("📝 Générer la Note ICAE", type="primary", key="gen_note_icae"):
-        # Convertir les graphiques en PNG
-        chart_evo_bytes = fig_to_png_bytes(st.session_state.get("_fig_evo"))
-        chart_persp_bytes = fig_to_png_bytes(st.session_state.get("_fig_persp"))
-
-        user_texts = {
-            "accroche_evolution": accroche_evo,
-            "paragraphs_evolution": paras_evo,
-            "accroche_perspectives": accroche_persp,
-            "paragraphs_perspectives": paras_persp,
-        }
-
-        logo = str(LOGO_PATH) if LOGO_PATH.exists() else None
-
-        doc_bytes = generate_note_icae(
-            country_name=entity_name,
-            trimestre=trim_recent,
-            annee=annee_recent,
-            icae_data={},
-            chart_evolution_bytes=chart_evo_bytes,
-            chart_perspectives_bytes=chart_persp_bytes,
-            logo_path=logo,
-            user_texts=user_texts,
-        )
-
-        download_button(
-            doc_bytes,
-            f"Note_ICAE_{entity}_{trim_recent}_{annee_recent}.docx",
-            "📥 Télécharger la Note ICAE",
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        )
-        st.success("✅ Document généré !")
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# NOTE NOWCAST
-# ════════════════════════════════════════════════════════════════════════════
-elif report_type == "Note Nowcast":
-    st.header("Note Nowcast — Rapport technique")
-
-    has_nowcast = "nowcast_results" in st.session_state
-
-    if not has_nowcast:
-        st.warning("⚠️ Aucun résultat Nowcast disponible. Lancez le Module 3 d'abord.")
-        st.stop()
-
-    nowcast_data = st.session_state["nowcast_results"]
-    nowcast_pib = st.session_state.get("nowcast_pib", {})
-
-    results_for_report = {}
-    chart_bytes = {}
-
-    for country_code, results in nowcast_data.items():
-        perf_rows = []
-        best_model = None
-        best_rmse = np.inf
-        for name, r in results.items():
-            if name.startswith("_") or not isinstance(r, dict) or "metrics" not in r:
-                continue
-            m = r["metrics"]
-            rmse_out = m["out_sample"].get("rmse", np.inf)
-            if not np.isnan(rmse_out) and rmse_out < best_rmse:
-                best_rmse = rmse_out
-                best_model = name
-            perf_rows.append({
-                "Modèle": name,
-                "RMSE (in)": round(m["in_sample"].get("rmse", np.nan), 2),
-                "MAE (in)": round(m["in_sample"].get("mae", np.nan), 2),
-                "MAPE (in)": round(m["in_sample"].get("mape", np.nan), 2),
-                "RMSE (out)": round(m["out_sample"].get("rmse", np.nan), 2),
-                "MAE (out)": round(m["out_sample"].get("mae", np.nan), 2),
-                "MAPE (out)": round(m["out_sample"].get("mape", np.nan), 2),
-                "Corrélation": round(r.get("correlation", np.nan), 3),
-            })
-
-        pib_q = nowcast_pib.get(country_code)
-        forecasts = {m: r["forecast"] for m, r in results.items()
-                     if not m.startswith("_") and isinstance(r, dict) and "forecast" in r}
-
-        results_for_report[country_code] = {
-            "metrics_df": pd.DataFrame(perf_rows),
-            "pib_q": pib_q,
-            "forecasts": forecasts,
-            "best_model": best_model,
-            "country_name": COUNTRY_NAMES.get(country_code, country_code),
-        }
-
-        # ── Graphique nowcast pour le rapport ──
-        try:
-            from ui.charts import chart_nowcast
-            _fig_nw = chart_nowcast(pib_q, results,
-                                    title=f"PIB et Nowcasts — {COUNTRY_NAMES.get(country_code, country_code)}")
-            chart_bytes[country_code] = fig_to_png_bytes(_fig_nw)
-        except Exception:
-            pass
-
-        st.subheader(f"Résultats — {COUNTRY_NAMES.get(country_code, country_code)}")
-        st.dataframe(pd.DataFrame(perf_rows), use_container_width=True,
-                     hide_index=True)
-        if best_model:
-            st.info(f"Meilleur modèle (RMSE out-of-sample) : **{best_model}**")
-
-    # ── Paramètres globaux pour la note ──
-    _nw_params = {
-        "periode": pd.Timestamp.now().strftime("%B %Y"),
-        "models_used": sorted({m for r in results_for_report.values()
-                               for m in r.get("forecasts", {}).keys()}),
-        "hf_vars": st.session_state.get("now_hf_vars", []),
-    }
-
-    if st.button("📝 Générer la Note Nowcast", type="primary",
-                 key="gen_note_nowcast"):
-        logo = str(LOGO_PATH) if LOGO_PATH.exists() else None
-
-        doc_bytes = generate_note_nowcast(
-            results_by_country=results_for_report,
-            chart_bytes=chart_bytes,
-            logo_path=logo,
-            params=_nw_params,
-        )
-
-        download_button(
-            doc_bytes,
-            f"Note_Nowcast_{pd.Timestamp.now().strftime('%Y-%m-%d')}.docx",
-            "📥 Télécharger la Note Nowcast",
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        )
-        st.success("✅ Document généré !")
+genre = st.radio("Type de note", ["Note ICAE", "Note Nowcast"], horizontal=True, key="m5_type")
+if genre == "Note ICAE":
+    note_icae()
+else:
+    note_nowcast()

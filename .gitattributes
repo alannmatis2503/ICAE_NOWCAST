@@ -1,0 +1,2 @@
+*.bat text eol=crlf
+Dockerfile text eol=lf

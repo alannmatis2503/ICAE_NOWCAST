@@ -3,18 +3,34 @@ import numpy as np
 import pandas as pd
 
 
+from core.periodes import label_trimestre
+
+
 def quarterly_mean(monthly_series: pd.Series,
                    dates: pd.Series) -> pd.DataFrame:
-    """Calcule l'ICAE trimestriel = moyenne des 3 mois du trimestre."""
-    df = pd.DataFrame({"date": pd.to_datetime(dates), "value": monthly_series.values})
+    """ICAE trimestriel = moyenne des mois du trimestre.
+
+    Les premiers trimestres incomplets sont écartés (comme dans les classeurs).
+    Un dernier trimestre incomplet est conservé et signalé par complet=False.
+    """
+    df = pd.DataFrame({"date": pd.to_datetime(dates).values,
+                       "value": np.asarray(monthly_series, dtype=float)})
+    df = df.dropna(subset=["value"])
     df["quarter"] = df["date"].dt.to_period("Q")
     q = df.groupby("quarter").agg(
         icae_trim=("value", "mean"),
         debut=("date", "min"),
         fin=("date", "max"),
         n=("value", "count"),
-    ).reset_index()
-    q["trimestre"] = q["quarter"].astype(str)
+    )
+    if len(q):
+        q = q.reindex(pd.period_range(q.index[0], q.index[-1], freq="Q", name="quarter"))
+        q["n"] = q["n"].fillna(0).astype(int)
+    q = q.reset_index()
+    while len(q) and q["n"].iloc[0] < 3:
+        q = q.iloc[1:].reset_index(drop=True)
+    q["complet"] = q["n"] == 3
+    q["trimestre"] = [label_trimestre(p) for p in q["quarter"]]
     return q
 
 
@@ -39,6 +55,7 @@ def contributions_sectorielles(m_df: pd.DataFrame, codification: pd.DataFrame,
     sectors = {}
     for col in m_df.columns:
         sect = code_to_sector.get(col, "Autre")
+        sect = "Autre" if pd.isna(sect) or not str(sect).strip() else str(sect).strip()
         if sect not in sectors:
             sectors[sect] = []
         sectors[sect].append(col)
@@ -46,27 +63,32 @@ def contributions_sectorielles(m_df: pd.DataFrame, codification: pd.DataFrame,
     contrib = pd.DataFrame(index=m_df.index)
     contrib["Date"] = pd.to_datetime(dates).values
     for sect, cols in sectors.items():
-        contrib[sect] = m_df[cols].sum(axis=1)
+        # min_count=1 : un mois sans aucune donnée reste vide
+        contrib[sect] = m_df[cols].sum(axis=1, min_count=1)
 
     return contrib
 
 
-def contributions_sectorielles_trim(m_df: pd.DataFrame,
-                                     codification: pd.DataFrame,
-                                     dates: pd.Series) -> pd.DataFrame:
-    """
-    Calcule les contributions sectorielles trimestrielles.
-    Retourne un DataFrame avec colonnes = secteurs et 'trimestre', 'GA_Trim'.
-    """
-    contrib_m = contributions_sectorielles(m_df, codification, dates)
-    date_col = contrib_m["Date"]
-    sector_cols = [c for c in contrib_m.columns if c != "Date"]
+def contributions_ga_trim(points: pd.DataFrame, codification: pd.DataFrame,
+                          dates: pd.Series, q: pd.DataFrame) -> pd.DataFrame:
+    """Contributions sectorielles au glissement annuel trimestriel (points de %).
 
-    contrib_m["_quarter"] = pd.to_datetime(date_col).dt.to_period("Q")
-    q = contrib_m.groupby("_quarter")[sector_cols].mean().reset_index()
-    q["trimestre"] = q["_quarter"].astype(str)
-    q = q.drop(columns=["_quarter"])
-    return q
+    points : contributions mensuelles en points d'indice (points_contribution).
+    Le cumul des points d'un secteur donne sa part du niveau de l'ICAE ; la
+    contribution au GA est la variation sur quatre trimestres de la moyenne
+    trimestrielle de ce cumul, rapportée à l'ICAE du même trimestre de l'année
+    précédente. La somme des secteurs est égale au GA, sans facteur correctif.
+    """
+    secteurs = contributions_sectorielles(points, codification, dates)
+    cols = [c for c in secteurs.columns if c != "Date"]
+    cumul = secteurs[cols].cumsum()
+    cumul["_q"] = pd.to_datetime(dates).dt.to_period("Q").values
+    cumul_q = cumul.groupby("_q")[cols].mean().reindex(q["quarter"])
+    base = pd.Series(q["icae_trim"].values, index=cumul_q.index).shift(4)
+    out = (cumul_q - cumul_q.shift(4)).div(base, axis=0) * 100
+    out = out.reset_index(drop=True)
+    out["trimestre"] = q["trimestre"].values
+    return out
 
 
 def agg_m_to_q(monthly_df: pd.DataFrame, dates: pd.Series,
@@ -75,7 +97,8 @@ def agg_m_to_q(monthly_df: pd.DataFrame, dates: pd.Series,
     Agrège des séries mensuelles en trimestriel.
     agg_types : dict {col: 'stock'|'flow'|'mean'}, défaut='mean'
     - stock : dernière valeur non-NA du trimestre
-    - flow : somme
+    - flow : somme ; un trimestre incomplet est ramené à trois mois
+      (moyenne des mois disponibles × 3), sinon il paraîtrait en forte baisse
     - mean : moyenne
     """
     if agg_types is None:
@@ -95,7 +118,7 @@ def agg_m_to_q(monthly_df: pd.DataFrame, dates: pd.Series,
                 lambda s: s.dropna().iloc[-1] if s.dropna().shape[0] > 0 else np.nan
             )
         elif agg_type == "flow":
-            q_series = df.groupby("_quarter")[col].sum(min_count=1)
+            q_series = df.groupby("_quarter")[col].mean() * 3
         else:
             q_series = df.groupby("_quarter")[col].mean()
         result_frames.append(q_series.rename(col))
@@ -103,24 +126,3 @@ def agg_m_to_q(monthly_df: pd.DataFrame, dates: pd.Series,
     result = pd.concat(result_frames, axis=1)
     result.index.name = "quarter"
     return result.reset_index()
-
-
-def normalize_contrib_to_ga(contrib_trim: pd.DataFrame,
-                            ga_trim: pd.Series) -> pd.DataFrame:
-    """
-    Normalise les contributions sectorielles trimestrielles pour que
-    leur somme soit égale au GA trimestriel à chaque période.
-    Cela permet d'afficher barres empilées + courbe GA sur le même axe (%).
-    """
-    sector_cols = [c for c in contrib_trim.columns
-                   if c not in ("trimestre", "Date", "_quarter")]
-    result = contrib_trim.copy()
-    total = result[sector_cols].sum(axis=1)
-    for i in range(len(result)):
-        t = total.iloc[i]
-        ga = ga_trim.iloc[i] if i < len(ga_trim) else np.nan
-        if pd.notna(ga) and pd.notna(t) and abs(t) > 1e-10:
-            scale = ga / t
-            for col in sector_cols:
-                result.iloc[i, result.columns.get_loc(col)] *= scale
-    return result
