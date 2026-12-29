@@ -23,6 +23,10 @@ CUSTOM_CSS = """
     /* Contraste suffisant pour les textes secondaires */
     [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color: #595959; opacity: 1; }
 
+    /* « Missing Submit Button », affiché en anglais le temps que le bouton se charge.
+       Les messages de l'application, eux, sont dans un stElementContainer. */
+    [data-testid="stForm"] :not([data-testid="stElementContainer"]) > .stAlert { display: none; }
+
     /* Titres */
     h1 { color: #1F4E79; }
     h2 { color: #2E75B6; border-bottom: 2px solid #2E75B6; padding-bottom: 5px; }
