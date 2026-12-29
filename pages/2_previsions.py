@@ -103,32 +103,35 @@ def configurer(runs: dict) -> dict | None:
         st.warning("Choisissez au moins une méthode et une variable.")
         return None
     param = (debut, fin, horizon, bt, tuple(methodes), tuple(voulues))
-    if st.button("🚀 Lancer les prévisions", type="primary", key="m2_calcul"):
-        minimum = {"Mensuelle": 24, "Trimestrielle": 8, "Annuelle": 4}[freq]
-        barre, res, courtes, erreurs = st.progress(0.0), {}, [], []
-        for i, v in enumerate(voulues):
-            barre.progress(i / len(voulues), f"{base['libelles'][v]}…")
-            if donnees[v].notna().sum() < minimum:
-                courtes.append(base["libelles"][v])
-                continue
-            res[v] = run_all_forecasts(donnees[v], horizon, methodes, bt, freq)
-            erreurs += [f"{v}, {m} : {e}" for m, e in res[v]["erreurs"].items()]
-        barre.empty()
-        if not res:
-            st.error(f"Aucune série n'a les {minimum} observations nécessaires.")
-            return None
-        n = st.session_state["m2_n"] = st.session_state.get("m2_n", 0) + 1
-        runs[k] = dict(
-            id=n, titre=f"{qui} — {freq.lower()}", base=base, donnees=donnees, resultats=res,
-            dates_futures=fut, methodes=methodes, freq=freq, libelles=base["libelles"],
-            pays=base["pays"], actives=actives, param=param, courtes=courtes, erreurs=erreurs,
-            critere="MAPE", choix={}, corrections={})
-        st.success(f"✅ {len(res)} variables prolongées jusqu'à {etq(fut[-1])}.")
+    lancer = st.button("🚀 Lancer les prévisions", type="primary", key="m2_calcul")
+    zone = st.container()            # place fixe : les onglets ne sont pas réinitialisés
+    if lancer:
+        with zone:
+            minimum = {"Mensuelle": 24, "Trimestrielle": 8, "Annuelle": 4}[freq]
+            barre, res, courtes, erreurs = st.progress(0.0), {}, [], []
+            for i, v in enumerate(voulues):
+                barre.progress(i / len(voulues), f"{base['libelles'][v]}…")
+                if donnees[v].notna().sum() < minimum:
+                    courtes.append(base["libelles"][v])
+                    continue
+                res[v] = run_all_forecasts(donnees[v], horizon, methodes, bt, freq)
+                erreurs += [f"{v}, {m} : {e}" for m, e in res[v]["erreurs"].items()]
+            barre.empty()
+            if not res:
+                st.error(f"Aucune série n'a les {minimum} observations nécessaires.")
+                return None
+            n = st.session_state["m2_n"] = st.session_state.get("m2_n", 0) + 1
+            runs[k] = dict(
+                id=n, titre=f"{qui} — {freq.lower()}", base=base, donnees=donnees, resultats=res,
+                dates_futures=fut, methodes=methodes, freq=freq, libelles=base["libelles"],
+                pays=base["pays"], actives=actives, param=param, courtes=courtes, erreurs=erreurs,
+                critere="MAPE", choix={}, corrections={})
+            st.success(f"✅ {len(res)} variables prolongées jusqu'à {etq(fut[-1])}.")
     ctx = runs.get(k)
     if ctx:
         ctx["base"] = base               # réglages à jour, s'ils ont changé dans le Module 1
     if ctx and (ctx["param"] != param or not ctx["donnees"].equals(donnees)):
-        st.warning("⚠️ Les prévisions ci-dessous ont été calculées avec d'autres données ou paramètres. "
+        zone.warning("⚠️ Les prévisions ci-dessous ont été calculées avec d'autres données ou paramètres. "
                    "Relancez le calcul pour les mettre à jour.")
     return ctx
 

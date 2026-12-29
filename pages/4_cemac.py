@@ -241,31 +241,34 @@ st.caption("Poids : " + " · ".join(f"{nom_pays(p)} {100 * w:.1f} %".replace("."
 st.header("3. Calcul")
 param = (debut, fin, base_year, tuple(pib.items()), tuple(
     (p, icaes[p][1], round(float(icaes[p][0].sum()), 6)) for p in inclus))
-if st.button("🚀 Calculer l'ICAE CEMAC", type="primary", key="m4_calcul"):
-    try:
-        m = compute_icae_cemac({p: icaes[p][0].loc[debut:fin] for p in inclus}, poids, base_year)
-        q = quarterly_cemac(m, poids)
-        prevus = [d for d in (dossiers().get(p) for p in inclus if "Module 2" in icaes[p][1]) if d]
-        prevu = min((d["donnees"]["Date"][d["prevues"][d["calcul"]["results"]["active_cols"]]
-                                          .any(axis=1).values].min() for d in prevus), default=None)
-        n = st.session_state["m4_n"] = st.session_state.get("m4_n", 0) + 1
-        st.session_state["cemac"] = dict(
-            mensuel=m, trimestriel=q, poids=poids, pib=pib, annee_pib=annee_pib,
-            base_year=base_year,
-            versions={p: d["version"] for p, d in dossiers().items()
-                      if p in inclus and "(Module" in icaes[p][1]},
-            sources={p: icaes[p][1] for p in inclus}, param=param, version=n,
-            contrib_mens=contributions_pays(m, poids, 12), contrib_trim=contributions_pays(q, poids, 4),
-            premier_prevu=label_trimestre(prevu) if pd.notna(prevu) else None)
-        st.success("✅ ICAE CEMAC calculé.")
-    except Exception as e:
-        erreur_calcul(e)
-        terminer()
+lancer = st.button("🚀 Calculer l'ICAE CEMAC", type="primary", key="m4_calcul")
+zone = st.container()            # place fixe : les onglets ne sont pas réinitialisés
+if lancer:
+    with zone:
+        try:
+            m = compute_icae_cemac({p: icaes[p][0].loc[debut:fin] for p in inclus}, poids, base_year)
+            q = quarterly_cemac(m, poids)
+            prevus = [d for d in (dossiers().get(p) for p in inclus if "Module 2" in icaes[p][1]) if d]
+            prevu = min((d["donnees"]["Date"][d["prevues"][d["calcul"]["results"]["active_cols"]]
+                                              .any(axis=1).values].min() for d in prevus), default=None)
+            n = st.session_state["m4_n"] = st.session_state.get("m4_n", 0) + 1
+            st.session_state["cemac"] = dict(
+                mensuel=m, trimestriel=q, poids=poids, pib=pib, annee_pib=annee_pib,
+                base_year=base_year,
+                versions={p: d["version"] for p, d in dossiers().items()
+                          if p in inclus and "(Module" in icaes[p][1]},
+                sources={p: icaes[p][1] for p in inclus}, param=param, version=n,
+                contrib_mens=contributions_pays(m, poids, 12), contrib_trim=contributions_pays(q, poids, 4),
+                premier_prevu=label_trimestre(prevu) if pd.notna(prevu) else None)
+            st.success("✅ ICAE CEMAC calculé.")
+        except Exception as e:
+            erreur_calcul(e)
+            terminer()
 if "cemac" not in st.session_state:
     terminer()
 r = st.session_state["cemac"]
 if r["param"] != param:
-    st.warning("⚠️ Les résultats ci-dessous correspondent à d'autres données ou paramètres. "
+    zone.warning("⚠️ Les résultats ci-dessous correspondent à d'autres données ou paramètres. "
                "Relancez le calcul pour les mettre à jour.")
 
 # ── Résultats ─────────────────────────────────────────────────────────────

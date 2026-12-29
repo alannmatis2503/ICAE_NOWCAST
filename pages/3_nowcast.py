@@ -264,38 +264,41 @@ def configurer(nowcasts: dict) -> str | None:
                    f"{mois_annee(der)}). Les flux sont ramenés à trois mois.")
     param = (id_pib, methode, tuple(choisies), tuple(agg[v] for v in choisies), tuple(modeles),
              n_fact, h_test, spec, len(donnees), base["id"])
-    if st.button("🚀 Lancer le Nowcast", type="primary", key="m3_calcul"):
-        try:
-            with st.spinner("Estimation des modèles…"):
-                pib_q, note = pib, ""
-                if methode:
-                    pib_q = disaggregate_annual(pib_annuel, "Trimestrielle", hf_q, methode)
-                    note = pib_q.attrs["methode"] + (
-                        f" ({pib_q.attrs['note']})" if pib_q.attrs["note"] else "")
-                r = run_nowcast(pib_q, hf_q, modeles, h_test, n_fact, spec)
-            erreurs, align = r.pop("_errors", []), r.pop("_align", {})
-            repere = r.pop("_repere", None)
-            if not r:
-                raise ValueError(" ".join(erreurs))
-        except Exception as e:
-            erreur_calcul(e, "Nowcast impossible")
-            return pays if pays in nowcasts else None
-        n = st.session_state["m3_n"] = st.session_state.get("m3_n", 0) + 1
-        nowcasts[pays] = dict(
-            pays=pays, pib=pib_q, modeles=r, erreurs=erreurs, param=param, version=n,
-            repere=repere, specification=spec,
-            hf=donnees[["Date"] + choisies], agregation={v: agg[v] for v in choisies},
-            libelles=lib, pib_annuel=pib_annuel if methode else None, note=note,
-            params={"Pays": nom_pays(pays), "Modèles": ", ".join(r),
-                    "PIB expliqué en": SPECIFICATIONS[spec].split(" (")[0],
-                    "Facteurs (PC)": n_fact, "Trimestres de validation": h_test,
-                    "Repère : dernier GA prolongé, RMSE de validation": f"{repere['rmse']:.1f}",
-                    "Période d'estimation": align.get("common_range", ""),
-                    "Trimestrialisation du PIB": note or "PIB déjà trimestriel",
-                    "Indicateurs": ", ".join(str(lib[v]) for v in choisies)})
-        st.success("✅ Nowcast terminé.")
+    lancer = st.button("🚀 Lancer le Nowcast", type="primary", key="m3_calcul")
+    zone = st.container()            # place fixe : les onglets ne sont pas réinitialisés
+    if lancer:
+        with zone:
+            try:
+                with st.spinner("Estimation des modèles…"):
+                    pib_q, note = pib, ""
+                    if methode:
+                        pib_q = disaggregate_annual(pib_annuel, "Trimestrielle", hf_q, methode)
+                        note = pib_q.attrs["methode"] + (
+                            f" ({pib_q.attrs['note']})" if pib_q.attrs["note"] else "")
+                    r = run_nowcast(pib_q, hf_q, modeles, h_test, n_fact, spec)
+                erreurs, align = r.pop("_errors", []), r.pop("_align", {})
+                repere = r.pop("_repere", None)
+                if not r:
+                    raise ValueError(" ".join(erreurs))
+            except Exception as e:
+                erreur_calcul(e, "Nowcast impossible")
+                return pays if pays in nowcasts else None
+            n = st.session_state["m3_n"] = st.session_state.get("m3_n", 0) + 1
+            nowcasts[pays] = dict(
+                pays=pays, pib=pib_q, modeles=r, erreurs=erreurs, param=param, version=n,
+                repere=repere, specification=spec,
+                hf=donnees[["Date"] + choisies], agregation={v: agg[v] for v in choisies},
+                libelles=lib, pib_annuel=pib_annuel if methode else None, note=note,
+                params={"Pays": nom_pays(pays), "Modèles": ", ".join(r),
+                        "PIB expliqué en": SPECIFICATIONS[spec].split(" (")[0],
+                        "Facteurs (PC)": n_fact, "Trimestres de validation": h_test,
+                        "Repère : dernier GA prolongé, RMSE de validation": f"{repere['rmse']:.1f}",
+                        "Période d'estimation": align.get("common_range", ""),
+                        "Trimestrialisation du PIB": note or "PIB déjà trimestriel",
+                        "Indicateurs": ", ".join(str(lib[v]) for v in choisies)})
+            st.success("✅ Nowcast terminé.")
     if pays in nowcasts and nowcasts[pays]["param"] != param:
-        st.warning("⚠️ Le nowcast ci-dessous a été calculé avec d'autres données ou paramètres. "
+        zone.warning("⚠️ Le nowcast ci-dessous a été calculé avec d'autres données ou paramètres. "
                    "Relancez le calcul pour le mettre à jour.")
     return pays if pays in nowcasts else None
 

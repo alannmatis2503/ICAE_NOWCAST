@@ -107,16 +107,19 @@ if contenu is not None:
     if d and d["prevues"] is not None and d["source"] == contenu:
         st.info("Ce pays contient des prévisions validées dans le Module 2. Un nouveau calcul ici "
                 "repart des données du classeur, sans ces prévisions.")
-    if st.button("🚀 Lancer le calcul ICAE", type="primary", key="m1_calcul"):
-        try:
-            with st.spinner("Calcul en cours…"):
-                d = deposer(pays, source=contenu, nom=nom, feuille_donnees=feuille_d,
-                            donnees=retenues, codification=editee, base_year=base_year,
-                            sigma_mode=sigma_mode, rolling_window=fenetre)
-            st.success("✅ Calcul terminé.")
-        except Exception as e:
-            erreur_calcul(e)
-            st.stop()
+    lancer = st.button("🚀 Lancer le calcul ICAE", type="primary", key="m1_calcul")
+    zone = st.container()            # place fixe : les onglets ne sont pas réinitialisés
+    if lancer:
+        with zone:
+            try:
+                with st.spinner("Calcul en cours…"):
+                    d = deposer(pays, source=contenu, nom=nom, feuille_donnees=feuille_d,
+                                donnees=retenues, codification=editee, base_year=base_year,
+                                sigma_mode=sigma_mode, rolling_window=fenetre)
+                st.success("✅ Calcul terminé.")
+            except Exception as e:
+                erreur_calcul(e)
+                st.stop()
     if d is None:
         st.stop()
     a_jour = (d["source"] == contenu and d["base_year"] == base_year
@@ -124,7 +127,7 @@ if contenu is not None:
               and d["codification"].equals(editee)
               and (d["prevues"] is not None or d["donnees"].equals(retenues)))
     if not a_jour:
-        st.warning("⚠️ Les résultats ci-dessous correspondent à un calcul antérieur : le fichier "
+        zone.warning("⚠️ Les résultats ci-dessous correspondent à un calcul antérieur : le fichier "
                    "ou les paramètres ont changé depuis. Relancez le calcul.")
 else:
     st.info("Résultats calculés pendant cette session. Chargez un classeur pour un nouveau calcul.")
