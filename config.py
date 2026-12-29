@@ -130,6 +130,7 @@ COLOR_FCST_BG = "#FDE9D9"  # orange clair – fond prévisions
 
 # ── Mode cloud ────────────────────────────────────────────────────────────
 # Vrai sur Hugging Face : pas de dossier partagé, et fichiers effacés à chaque redémarrage
+# (sauf les comptes, sur le disque durable : voir core/acces.py)
 CLOUD_MODE = bool(os.environ.get("SPACE_ID"))
 
 # ── Modèles Nowcast ───────────────────────────────────────────────────────

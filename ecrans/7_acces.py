@@ -63,7 +63,11 @@ if not creation and choix != st.session_state["utilisateur"]:
             except ValueError as e:
                 st.error(str(e))
 
-if CLOUD_MODE:
+if acces.stockage_durable():
+    st.info("Les comptes créés ici sont **conservés automatiquement**, même quand l'application redémarre. "
+            "Le mot de passe du compte défini par le secret **ICAE_ADMIN_MOT_DE_PASSE** se change dans "
+            "ce secret, pas ici.")
+elif CLOUD_MODE:
     st.warning("En ligne, les comptes créés ici sont effacés au redémarrage du Space. Pour les "
                "conserver, copiez le texte ci-dessous dans le secret **ICAE_COMPTES** (*Settings → "
                "Variables and secrets*). Il contient les empreintes des mots de passe : ne le "

@@ -59,10 +59,15 @@ Le `Dockerfile` sert à Hugging Face. Dans *Settings → Variables and secrets* 
 | Secret | Rôle |
 |---|---|
 | `ICAE_ADMIN_MOT_DE_PASSE` | Obligatoire. Mot de passe du compte `admin`, au moins 8 caractères |
-| `ICAE_COMPTES` | Facultatif. Autres comptes : texte à copier depuis la page *Gestion des accès* |
+| `ICAE_COMPTES` | Inutile avec le disque ci-dessous. Autres comptes : texte à copier depuis la page *Gestion des accès* |
 
-Sans le premier, personne ne peut se connecter. Sans le second, les autres comptes sont effacés à chaque
-redémarrage. Les fichiers importés passent par les serveurs de Hugging Face : n'y chargez pas de données
+Sans le premier, personne ne peut se connecter.
+
+Pour conserver les comptes, un *Storage Bucket* **privé** est branché au Space sur `/data` (*Settings →
+Storage Buckets*, en lecture et écriture). L'application y écrit `comptes.json`. Sans lui, les comptes sont
+effacés à chaque redémarrage.
+
+Les fichiers importés passent par les serveurs de Hugging Face : n'y chargez pas de données
 non publiées sans l'accord de la BEAC.
 
 ## Organisation

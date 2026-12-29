@@ -94,6 +94,46 @@ def test_changer_le_mot_de_passe_ferme_les_sessions(chef):
     assert "a changé" in at.info[0].value
 
 
+# ── Comptes conservés en ligne ────────────────────────────────────────────
+@pytest.fixture
+def en_ligne(tmp_path, monkeypatch):
+    for v in ("ICAE_FICHIER_COMPTES", "ICAE_COMPTES", "ICAE_ADMIN_IDENTIFIANT"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("ICAE_ADMIN_MOT_DE_PASSE", MDP)
+    monkeypatch.setattr(acces, "CLOUD_MODE", True)
+    monkeypatch.setattr(acces, "APP_DIR", tmp_path / "app")
+    monkeypatch.setattr(acces, "DISQUE_DURABLE", tmp_path / "data")
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(acces.os.path, "ismount", lambda p: Path(p) == tmp_path / "data")
+    acces._essais.clear()
+    yield tmp_path
+    acces._essais.clear()
+
+
+def test_comptes_conserves_apres_redemarrage(en_ligne):
+    acces.enregistrer("agent", "Agent", ["GAB"], False, "phrase-de-test")
+    assert (en_ligne / "data" / "comptes.json").exists() and not (en_ligne / "app").exists()
+    acces._admin_secret.cache_clear()                   # redémarrage : la mémoire est vide
+    assert acces.verifier("agent", "phrase-de-test")
+    acces.supprimer("agent")
+    assert acces.droits("agent") is None
+
+
+def test_ancien_mot_de_passe_admin_refuse_apres_changement(en_ligne, monkeypatch):
+    acces.enregistrer("agent", "Agent", ["GAB"], False, "phrase-de-test")
+    assert "admin" not in (en_ligne / "data" / "comptes.json").read_text(encoding="utf-8").replace('"admin": ', "")
+    monkeypatch.setenv("ICAE_ADMIN_MOT_DE_PASSE", "nouveau-secret")
+    assert not acces.verifier("admin", MDP) and acces.verifier("admin", "nouveau-secret")
+    monkeypatch.setenv("ICAE_ADMIN_IDENTIFIANT", "direction")          # l'ancien compte disparaît
+    assert set(acces.comptes()) == {"direction", "agent"}
+
+
+def test_sans_disque_durable(en_ligne, monkeypatch):
+    monkeypatch.setattr(acces.os.path, "ismount", lambda p: False)
+    assert not acces.stockage_durable()
+    assert acces.chemin_comptes() == en_ligne / "app" / "donnees_acces" / "comptes.json"
+
+
 # ── Serveur réel, avec les réglages du Space ──────────────────────────────
 @pytest.fixture(scope="module")
 def serveur(tmp_path_factory):

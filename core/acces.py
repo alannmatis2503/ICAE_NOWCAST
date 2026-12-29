@@ -3,9 +3,13 @@
 Les comptes sont enregistrés dans un fichier JSON local. Les mots de passe n'y
 figurent pas : seule leur empreinte scrypt, avec un sel propre à chacun, est écrite.
 
-En ligne, ce fichier est effacé à chaque redémarrage. Deux variables secrètes le complètent :
-- ICAE_ADMIN_MOT_DE_PASSE : crée l'administrateur (ICAE_ADMIN_IDENTIFIANT, « admin » par défaut) ;
-- ICAE_COMPTES : contenu du fichier des comptes, à recopier depuis la page « Gestion des accès ».
+En ligne :
+- ICAE_ADMIN_MOT_DE_PASSE (variable secrète) crée l'administrateur, « admin » par défaut
+  (ICAE_ADMIN_IDENTIFIANT). Ce compte n'est jamais écrit dans le fichier : un ancien mot de
+  passe ne doit pas survivre au changement du secret ;
+- le fichier est sur le disque durable branché au Space (bucket privé, voir DISQUE_DURABLE) ;
+- sans ce disque, il est effacé à chaque redémarrage. ICAE_COMPTES (variable secrète) peut alors
+  contenir les comptes, à recopier depuis la page « Gestion des accès ».
 """
 import functools
 import hashlib
@@ -22,6 +26,7 @@ from pathlib import Path
 from config import APP_DIR, CLOUD_MODE, COUNTRY_CODES
 
 ENTITES = COUNTRY_CODES + ["CEMAC"]
+DISQUE_DURABLE = Path("/data")
 LONGUEUR_MIN = 8
 # Essais de connexion : (nombre, durée en secondes), par poste puis pour le compte entier.
 # La limite par poste évite qu'un visiteur bloque l'administrateur en se trompant exprès.
@@ -34,9 +39,20 @@ _calculs = threading.Semaphore(2)          # une empreinte demande 16 Mo de mém
 _essais = {}                               # {(identifiant, poste ou None): [dates des essais]}
 
 
+def stockage_durable() -> bool:
+    """Vrai si les comptes en ligne survivent au redémarrage (disque réellement branché)."""
+    return CLOUD_MODE and os.path.ismount(DISQUE_DURABLE)
+
+
 def chemin_comptes() -> Path:
-    return Path(os.environ.get("ICAE_FICHIER_COMPTES")
-                or APP_DIR / "donnees_acces" / "comptes.json")
+    dossier = DISQUE_DURABLE if stockage_durable() else APP_DIR / "donnees_acces"
+    return Path(os.environ.get("ICAE_FICHIER_COMPTES") or dossier / "comptes.json")
+
+
+def _admin_du_secret() -> str | None:
+    """Identifiant de l'administrateur défini par variable secrète, None s'il n'y en a pas."""
+    mdp = os.environ.get("ICAE_ADMIN_MOT_DE_PASSE")
+    return _controler(os.environ.get("ICAE_ADMIN_IDENTIFIANT") or "admin", mdp) if mdp else None
 
 
 def _lire() -> dict:
@@ -45,11 +61,15 @@ def _lire() -> dict:
         tous = json.loads(p.read_text(encoding="utf-8"))["utilisateurs"]
     else:
         tous = json.loads(os.environ.get("ICAE_COMPTES") or '{"utilisateurs": {}}')["utilisateurs"]
-    mdp = os.environ.get("ICAE_ADMIN_MOT_DE_PASSE")
-    if mdp:
-        ident = _controler(os.environ.get("ICAE_ADMIN_IDENTIFIANT") or "admin", mdp)
-        tous[ident] = _admin_secret(mdp)
+    ident = _admin_du_secret()
+    if ident:
+        tous[ident] = _admin_secret(os.environ["ICAE_ADMIN_MOT_DE_PASSE"])
     return tous
+
+
+def _sans_admin_du_secret(tous: dict) -> dict:
+    ident = _admin_du_secret()
+    return {k: c for k, c in tous.items() if k != ident}
 
 
 @functools.lru_cache(maxsize=1)
@@ -62,7 +82,7 @@ def _admin_secret(mot_de_passe: str) -> dict:
 
 def exporter() -> str:
     """Contenu à placer dans la variable secrète ICAE_COMPTES (empreintes, sans mot de passe)."""
-    return json.dumps({"utilisateurs": _lire()}, ensure_ascii=False)
+    return json.dumps({"utilisateurs": _sans_admin_du_secret(_lire())}, ensure_ascii=False)
 
 
 def _ecrire(comptes: dict) -> None:
@@ -70,7 +90,7 @@ def _ecrire(comptes: dict) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"utilisateurs": comptes}, f, ensure_ascii=False, indent=2)
+        json.dump({"utilisateurs": _sans_admin_du_secret(comptes)}, f, ensure_ascii=False, indent=2)
     os.replace(tmp, p)
 
 

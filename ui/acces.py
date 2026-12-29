@@ -83,7 +83,8 @@ def exiger_connexion() -> dict:
             existe = bool(acces.comptes())
         except (ValueError, KeyError):
             st.error("Les comptes n'ont pas pu être lus : vérifiez les variables secrètes "
-                     "ICAE_ADMIN_MOT_DE_PASSE (au moins 8 caractères) et ICAE_COMPTES.")
+                     "ICAE_ADMIN_MOT_DE_PASSE (au moins 8 caractères) et ICAE_COMPTES, puis le fichier "
+                     "comptes.json.")
             st.stop()
         if existe:
             _formulaire_connexion()
