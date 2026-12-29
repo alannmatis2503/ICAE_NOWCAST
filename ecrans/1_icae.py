@@ -3,7 +3,7 @@ import pandas as pd
 import streamlit as st
 
 from config import etiquette_pays, nom_pays
-from core.icae_engine import priors_effectifs
+from core.icae_engine import message_ecartees, priors_effectifs
 from core.periodes import mois_annee
 from core.quarterly import contributions_sectorielles
 from ui.charts import chart_contributions, chart_ga, chart_icae, nom_serie
@@ -138,6 +138,8 @@ pays, res, q = d["pays"], d["calcul"]["results"], d["calcul"]["quarterly"]
 v = d["version"]
 st.header(f"5. Résultats — {nom_pays(pays)}")
 dates = pd.DatetimeIndex(res["dates"])
+if message_ecartees(res):
+    st.warning(message_ecartees(res))
 publies = [m for m, x in zip(dates, res["icae"]) if pd.notna(x)]
 debut_prevu = None
 if d["prevues"] is not None:

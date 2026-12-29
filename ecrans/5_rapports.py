@@ -1,16 +1,16 @@
 """Module 5 — Notes Word (ICAE et Nowcast)."""
-import io
 from datetime import datetime
 
 import pandas as pd
 import streamlit as st
 
 from config import LOGO_PATH, du_pays, etiquette_pays, nom_pays
+from core.controles import lire_nombre
 from core.icae_engine import calculer_pays
 from core.nowcast_engine import serie_prolongee
 from core.periodes import label_trimestre, parse_trimestre
 from core.redaction import fr, texte_evolution, texte_perspectives
-from io_utils.excel_reader import detecter_pays, noms_feuilles
+from io_utils.excel_reader import detecter_pays, lire_feuille, noms_feuilles
 from io_utils.export_pib import meilleur_modele
 from io_utils.word_report import generate_note_icae, generate_note_nowcast
 from ui.acces import acces_cemac, pays_autorises
@@ -61,7 +61,7 @@ def _colonne(df, *motifs):
 
 def _table_trimestrielle(contenu: bytes) -> tuple:
     """(table trimestrielle, contributions ou None) d'un fichier libre."""
-    feuilles = pd.read_excel(io.BytesIO(contenu), sheet_name=None, engine="openpyxl")
+    feuilles = {f: lire_feuille(contenu, f) for f in noms_feuilles(contenu)}
     q = contrib = None
     for df in feuilles.values():
         ct, cga, cic = (_colonne(df, "trim"), _colonne(df, "ga"), _colonne(df, "icae"))
@@ -69,7 +69,7 @@ def _table_trimestrielle(contenu: bytes) -> tuple:
             t = pd.DataFrame({"p": [parse_trimestre(v) for v in df[ct]]})
             for nom, c in (("GA_Trim", cga), ("icae_trim", cic), ("GT_Trim", _colonne(df, "gt"))):
                 if c is not None:
-                    t[nom] = pd.to_numeric(df[c], errors="coerce").values
+                    t[nom] = [lire_nombre(v) for v in df[c]]
             q = t.dropna(subset=["p"]).drop_duplicates("p").set_index("p").sort_index()
     if q is None:
         raise ValueError("aucune feuille ne contient une colonne « Trimestre » et une colonne "
@@ -85,7 +85,7 @@ def _table_trimestrielle(contenu: bytes) -> tuple:
     for nom, df in feuilles.items():
         ct = _colonne(df, "trim")
         if "contrib" in nom.lower() and ct is not None:
-            c = df.drop(columns=ct).apply(pd.to_numeric, errors="coerce").dropna(axis=1, how="all")
+            c = df.drop(columns=ct).map(lire_nombre).dropna(axis=1, how="all")
             c.index = [parse_trimestre(v) for v in df[ct]]
             contrib = c[~c.index.isna() & ~c.index.duplicated()].reindex(q.index)
             contrib = contrib.reset_index(drop=True)
@@ -108,6 +108,8 @@ def depuis_fichier() -> dict | None:
         feuilles = noms_feuilles(contenu)
         if {"Codification", "Donnees_calcul"} <= set(feuilles):
             lu = lire(contenu, f.name)
+            for a in lu["avertissements"]:
+                st.warning(a)
             pays = fixer_pays(lu["pays"], f"m5_{k}")
             calcul = calculer_pays(lu["donnees"], lu["codification"], lu["base_year"],
                                    lu["sigma_mode"])

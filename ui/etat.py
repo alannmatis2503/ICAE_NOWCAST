@@ -210,6 +210,8 @@ def charger_donnees(cle: str, freq: str = "Mensuelle") -> dict | None:
             feuille = st.selectbox("Feuille", feuilles, feuille_par_defaut(contenu, feuilles, freq),
                                    key=f"{cle}_feuille_{k}")
         t, _ = lire_tableau(contenu, feuille, freq)
+        for a in t.attrs["avertissements"]:
+            st.warning(a)
     except Exception as e:
         st.error(f"❌ Lecture impossible : {e}")
         st.stop()

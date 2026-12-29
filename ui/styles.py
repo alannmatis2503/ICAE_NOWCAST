@@ -20,6 +20,9 @@ CUSTOM_CSS = """
     /* Sidebar */
     [data-testid="stSidebar"] { min-width: 280px; }
     
+    /* Contraste suffisant pour les textes secondaires */
+    [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color: #595959; opacity: 1; }
+
     /* Titres */
     h1 { color: #1F4E79; }
     h2 { color: #2E75B6; border-bottom: 2px solid #2E75B6; padding-bottom: 5px; }
@@ -31,3 +34,7 @@ def inject_css():
     """Injecte le CSS personnalisé dans la page."""
     import streamlit as st
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+    # Streamlit déclare ses pages en anglais : le navigateur proposait de les traduire
+    with st.sidebar:
+        st.html("<script>document.documentElement.lang = 'fr'</script>",
+                unsafe_allow_javascript=True)

@@ -44,6 +44,21 @@ def _propre(v):
     return v
 
 
+def cellules(ws) -> dict:
+    """{(ligne, colonne): cellule} des seules cellules présentes dans la feuille.
+
+    iter_rows et max_row parcourent aussi tout l'espace vide : une case oubliée à la
+    ligne 400 000 bloquait l'export plusieurs minutes.
+    """
+    return dict(ws._cells)
+
+
+def derniere_ligne(ws, colonne: int = 1) -> int:
+    """Dernière ligne dont la colonne donnée contient une valeur (au moins 1)."""
+    return max((i for (i, j), c in cellules(ws).items()
+                if j == colonne and str(c.value if c.value is not None else "").strip()), default=1)
+
+
 def copier_style(source, cible) -> None:
     if source.has_style:
         cible._style = copy(source._style)
@@ -62,11 +77,10 @@ class Classeur:
         cache = openpyxl.load_workbook(io.BytesIO(source), data_only=True)
         for ws in self.wb:
             vals = self.valeurs.setdefault(ws.title, {})
-            ws_cache = cache[ws.title]
-            for ligne in ws.iter_rows():
-                for c in ligne:
-                    if c.data_type == "f":
-                        vals[c.coordinate] = ws_cache[c.coordinate].value
+            en_cache = cellules(cache[ws.title])
+            for pos, c in cellules(ws).items():
+                if c.data_type == "f":
+                    vals[c.coordinate] = en_cache[pos].value if pos in en_cache else None
 
     # ── Feuilles ──────────────────────────────────────────────────────────
     def feuille(self, nom: str, avant: str | None = None):
@@ -89,6 +103,8 @@ class Classeur:
         """Écrit une valeur (None efface la cellule)."""
         c = ws.cell(ligne, col)
         c.value = _propre(valeur)
+        if c.data_type == "f":           # texte commençant par « = » : reste un texte
+            c.data_type = "s"
         self.valeurs.setdefault(ws.title, {}).pop(c.coordinate, None)
         return self._habille(c, fmt, police, fond)
 
@@ -122,12 +138,11 @@ class Classeur:
 
     def effacer(self, ws, ligne_min: int, ligne_max: int = None, col_min: int = 1,
                 col_max: int = None):
-        for ligne in ws.iter_rows(min_row=ligne_min, max_row=ligne_max or ws.max_row,
-                                  min_col=col_min, max_col=col_max or ws.max_column):
-            for c in ligne:
-                if c.value is not None:
-                    c.value = None
-                    self.valeurs.get(ws.title, {}).pop(c.coordinate, None)
+        for (i, j), c in cellules(ws).items():
+            if (c.value is not None and ligne_min <= i <= (ligne_max or i)
+                    and col_min <= j <= (col_max or j)):
+                c.value = None
+                self.valeurs.get(ws.title, {}).pop(c.coordinate, None)
 
     def notes(self, nom: str, titre: str, lignes: list):
         """Feuille d'explications : liste de textes ou de couples (libellé, valeur)."""
@@ -187,6 +202,6 @@ def _injecter(xml: str, valeurs: dict) -> str:
     return _CELLULE.sub(remplace, xml)
 
 
-__all__ = ["Classeur", "L", "copier_style", "FOND_PREVISION", "FOND_SAISIE",
+__all__ = ["Classeur", "L", "copier_style", "cellules", "derniere_ligne", "FOND_PREVISION", "FOND_SAISIE",
            "POLICE_PREVISION", "POLICE_SAISIE", "POLICE_NOTE", "POLICE_TITRE",
            "POLICE_NORMALE", "POLICE_ENTETE", "FOND_ENTETE"]

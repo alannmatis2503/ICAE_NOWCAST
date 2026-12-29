@@ -8,7 +8,7 @@ from config import (
     ANNEE_BASE_CEMAC, CEMAC_TEMPLATE, COUNTRY_CODES, ENCRE, PIB_2014, PIB_REF_YEAR,
     etiquette_pays, nom_pays)
 from core.cemac_engine import compute_icae_cemac, contributions_pays, quarterly_cemac
-from core.icae_engine import calculer_pays
+from core.icae_engine import calculer_pays, message_ecartees
 from core.nowcast_engine import serie_prolongee
 from core.periodes import label_trimestre, mois_annee
 from io_utils.excel_reader import lire_pib_annuel, noms_feuilles
@@ -32,7 +32,7 @@ def icae_fichier(contenu: bytes, nom: str) -> tuple:
     r = calculer_pays(lu["donnees"], lu["codification"], lu["base_year"], lu["sigma_mode"])
     r = r["results"]
     return lu["pays"], pd.Series(r["icae"].values, index=pd.DatetimeIndex(r["dates"])), \
-        lu["avertissements"]
+        lu["avertissements"] + [m for m in [message_ecartees(r)] if m]
 
 
 def rassembler() -> dict:
@@ -207,6 +207,8 @@ with st.expander("📂 Utiliser les PIB d'un fichier"):
             feuilles = noms_feuilles(contenu)
             feuille = st.selectbox("Feuille", feuilles, key=f"m4_pib_f_{empreinte(contenu)}")
             t = lire_pib_annuel(contenu, feuille)
+            for a in t.attrs["avertissements"]:
+                st.warning(a)
             absents = [nom_pays(p) for p in inclus if p not in t.columns]
             if absents:
                 raise ValueError("PIB absent pour : " + ", ".join(absents))

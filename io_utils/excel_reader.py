@@ -10,7 +10,10 @@ import openpyxl
 import pandas as pd
 
 from config import COUNTRY_CODES, COUNTRY_NAMES, cle_secteur
-from core.periodes import est_annee, parse_trimestre
+from core.controles import (
+    cases_vides, citer, controler_dates, convertir, exiger_mois_consecutifs, lire_nombre,
+    valeurs_atypiques)
+from core.periodes import est_annee, lire_date, mois_annee, parse_trimestre
 
 
 def list_sheets(filepath) -> list:
@@ -19,6 +22,37 @@ def list_sheets(filepath) -> list:
     names = wb.sheetnames
     wb.close()
     return names
+
+
+# Textes lus comme des cases vides (erreurs Excel et « non disponible » courants)
+_VIDES = {"", "#N/A", "#N/D", "#VALUE!", "#VALEUR!", "#REF!", "#DIV/0!", "#NAME?", "#NOM?", "#NUM!",
+          "#NOMBRE!", "#NULL!", "NA", "N/A", "NaN", "nan", "null", "NULL"}
+
+
+def lire_feuille(contenu, feuille: str) -> pd.DataFrame:
+    """Tableau d'une feuille, noms de colonnes sur la première ligne non vide.
+
+    Les lignes vides sont sautées dès la lecture : pd.read_excel les garde toutes, et une
+    case oubliée très bas dans la feuille occupait alors plusieurs gigaoctets.
+    """
+    wb = openpyxl.load_workbook(contenu if hasattr(contenu, "read") else io.BytesIO(contenu),
+                                read_only=True, data_only=True)
+    lignes = []
+    for ligne in wb[feuille].iter_rows(values_only=True):
+        ligne = [None if isinstance(v, str) and v.strip() in _VIDES else v for v in ligne]
+        if any(v is not None for v in ligne):
+            lignes.append(ligne)
+    wb.close()
+    if not lignes:
+        return pd.DataFrame()
+    n = max(j for ligne in lignes for j, v in enumerate(ligne, start=1) if v is not None)
+    lignes = [ligne[:n] + [None] * (n - len(ligne)) for ligne in lignes]
+    noms, vus = [], {}
+    for j, nom in enumerate(lignes[0]):
+        nom = f"Unnamed: {j}" if nom is None else nom
+        vus[nom] = vus.get(nom, 0) + 1
+        noms.append(nom if vus[nom] == 1 else f"{nom}.{vus[nom] - 1}")
+    return pd.DataFrame(lignes[1:], columns=noms)
 
 
 def read_consignes(filepath, sheet="Consignes") -> dict:
@@ -38,7 +72,7 @@ def read_consignes(filepath, sheet="Consignes") -> dict:
 
 def read_codification(filepath, sheet="Codification") -> pd.DataFrame:
     """Lit la feuille Codification et normalise ses noms de colonnes."""
-    df = pd.read_excel(filepath, sheet_name=sheet, engine="openpyxl")
+    df = lire_feuille(filepath, sheet)
     motifs = [("code", "Code"), ("label", "Label"), ("libell", "Label"),
               ("unit", "Unite_Source"), ("source", "Unite_Source"),
               ("sect", "Secteur"), ("prior", "PRIOR"), ("stat", "Statut")]
@@ -63,14 +97,16 @@ def rename_columns_to_codes(donnees: pd.DataFrame,
 
 def read_donnees_calcul(filepath, sheet="Donnees_calcul") -> pd.DataFrame:
     """Lit les séries mensuelles brutes (dates en première colonne)."""
-    df = pd.read_excel(filepath, sheet_name=sheet, engine="openpyxl")
+    df = lire_feuille(filepath, sheet)
     if df.shape[1] == 0:
-        return pd.DataFrame({"Date": pd.to_datetime([])})
+        df = pd.DataFrame({"Date": []})
     df = df.rename(columns={df.columns[0]: "Date"})
-    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
-    # Lignes sans date et colonnes sans en-tête : éléments parasites de la feuille
+    df = df[[c for c in df.columns if not str(c).startswith("Unnamed")]]
+    df["Date"], mauvaises = controler_dates(df["Date"])
+    # Lignes sans date : éléments parasites de la feuille
     df = df.dropna(subset=["Date"]).reset_index(drop=True)
-    return df[[c for c in df.columns if not str(c).startswith("Unnamed")]]
+    df.attrs["dates_illisibles"] = mauvaises
+    return df
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -147,7 +183,7 @@ def noms_feuilles(contenu: bytes) -> list:
 def feuille_par_defaut(contenu: bytes, feuilles: list, freq: str) -> int:
     """Rang de la première feuille dont les dates ont la fréquence voulue, sinon 0."""
     for i, f in enumerate(feuilles):
-        dates = pd.read_excel(io.BytesIO(contenu), sheet_name=f, usecols=[0], engine="openpyxl")
+        dates = lire_feuille(contenu, f)
         if dates.shape[1] and detecter_frequence(dates.iloc[:, 0]) == freq:
             return i
     return 0
@@ -162,14 +198,15 @@ def _valeurs_formules_perdues(contenu: bytes, donnees: pd.DataFrame, sheet: str)
     wb = openpyxl.load_workbook(io.BytesIO(contenu), read_only=True)
     lignes = wb[sheet].iter_rows(values_only=True)
     entetes = list(next(lignes))
-    par_date = {d: i for i, d in enumerate(donnees["Date"])}
+    par_date = {d: i for i, d in enumerate(donnees["Date"])}     # premier jour du mois
     echecs = []
     for ligne in lignes:
         formules = [(n, v) for n, v in zip(entetes[1:], ligne[1:])
                     if isinstance(v, str) and v.startswith("=") and n in donnees.columns]
         if not formules:
             continue
-        i = par_date.get(pd.to_datetime(ligne[0], errors="coerce"))
+        d = lire_date(ligne[0])
+        i = None if pd.isna(d) else par_date.get(d.replace(day=1).normalize())
         if i is None:
             continue
         for nom, v in formules:
@@ -197,6 +234,32 @@ def _sigma_mode(contenu: bytes, n_codes: int) -> str:
     return "uniform" if ligne and all(v in ("1", "1.0") for v in ligne) else "fixed"
 
 
+def _lire_statut(v) -> str | None:
+    """« Actif », « Inactif », ou None si le texte n'est pas reconnu."""
+    t = cle_secteur(v)
+    if t.startswith(("inact", "desact", "non act")) or t in ("non", "0", "0.0", "no"):
+        return "Inactif"
+    return "Actif" if t.startswith("act") or t in ("", "oui", "1", "1.0", "yes") else None
+
+
+def _controler_actives(donnees: pd.DataFrame, codif: pd.DataFrame) -> list:
+    """Messages sur les variables qui entrent dans l'indice."""
+    actives = codif[(codif["PRIOR"] > 0) & (codif["Statut"] == "Actif")]
+    codes, out = actives["Code"].tolist(), []
+    vides = cases_vides(donnees, codes)
+    if vides:
+        out.append("Cases vides au milieu des données : " + citer(vides) + ". Ces mois-là, la "
+                   "variable ne compte pas dans l'indice, et son niveau reste décalé ensuite.")
+    atypiques = valeurs_atypiques(donnees, codes)
+    if atypiques:
+        out.append("Valeurs inhabituelles, à vérifier (erreur de saisie ou d'unité ?) : "
+                   + citer(atypiques) + ". Elles sont utilisées telles quelles.")
+    sans = actives.loc[actives["Secteur"].fillna("").astype(str).str.strip() == "", "Code"]
+    if len(sans):
+        out.append("Secteur non renseigné, classé dans « Autre » : " + citer(sans) + ".")
+    return out
+
+
 def lire_classeur_pays(contenu: bytes, nom: str, sheet_donnees: str = "Donnees_calcul",
                        sheet_codif: str = "Codification") -> dict:
     """Lit un classeur pays et contrôle son contenu.
@@ -220,12 +283,29 @@ def lire_classeur_pays(contenu: bytes, nom: str, sheet_donnees: str = "Donnees_c
     if codif["Code"].duplicated().any():
         raise ValueError("Codes en double dans la codification : "
                          + ", ".join(codif.loc[codif["Code"].duplicated(), "Code"]))
-    codif["PRIOR"] = pd.to_numeric(codif["PRIOR"], errors="coerce").fillna(0.0).astype(float)
+    bruts = codif["PRIOR"].tolist()
+    codif["PRIOR"] = [lire_nombre(v) for v in bruts]
+    textes = [f"{c} « {b.strip()} »" for c, b, x in zip(codif["Code"], bruts, codif["PRIOR"])
+              if isinstance(b, str) and b.strip() and pd.isna(x)]
+    if textes:
+        avert.append("PRIOR illisible, traité comme nul (variable exclue de l'indice) : "
+                     + citer(textes) + ".")
+    codif["PRIOR"] = codif["PRIOR"].fillna(0.0).astype(float)
     if "Statut" not in codif.columns:
         codif["Statut"] = "Actif"
     codif["Statut"] = codif["Statut"].fillna("Actif").astype(str)
+    statuts = [_lire_statut(v) for v in codif["Statut"]]
+    inconnus = [f"{c} « {v.strip()} »" for c, v, s in zip(codif["Code"], codif["Statut"], statuts)
+                if s is None]
+    if inconnus:
+        avert.append("Statut non reconnu, traité comme « Actif » : " + citer(inconnus)
+                     + ". Écrivez « Actif » ou « Inactif ».")
+    codif["Statut"] = [s or "Actif" for s in statuts]
 
     donnees = read_donnees_calcul(io.BytesIO(contenu), sheet=sheet_donnees)
+    if donnees.attrs["dates_illisibles"]:
+        avert.append(f"Feuille « {sheet_donnees} » : lignes ignorées, car leur date n'est pas "
+                     "reconnue : " + citer(donnees.attrs["dates_illisibles"]) + ".")
     if donnees.empty:
         raise ValueError(f"Feuille « {sheet_donnees} » : aucune date reconnue en "
                          "première colonne.")
@@ -249,9 +329,13 @@ def lire_classeur_pays(contenu: bytes, nom: str, sheet_donnees: str = "Donnees_c
     if inconnues:
         avert.append("Colonnes de données sans code, ignorées : " + ", ".join(inconnues))
     donnees = donnees[["Date"] + codes].copy()
-    donnees[codes] = donnees[codes].apply(pd.to_numeric, errors="coerce")
-    if donnees["Date"].duplicated().any():
-        avert.append("Dates en double : seule la dernière ligne de chaque date est gardée.")
+    donnees[codes], messages = convertir(donnees[codes], [mois_annee(d) for d in donnees["Date"]])
+    avert += messages
+    doubles = donnees["Date"].duplicated()
+    if doubles.any():
+        avert.append("Mois en double : "
+                     + citer([mois_annee(d) for d in donnees.loc[doubles, "Date"].unique()])
+                     + ". Seule la dernière ligne de chaque mois est gardée.")
         donnees = donnees.drop_duplicates("Date", keep="last")
     donnees = donnees.sort_values("Date").reset_index(drop=True)
     # Lignes finales sans aucune donnée (mois préparés à l'avance)
@@ -259,6 +343,8 @@ def lire_classeur_pays(contenu: bytes, nom: str, sheet_donnees: str = "Donnees_c
     if not pleines.any():
         raise ValueError(f"Feuille « {sheet_donnees} » : aucune valeur numérique.")
     donnees = donnees.loc[:pleines[pleines].index[-1]]
+    exiger_mois_consecutifs(donnees["Date"])
+    avert += _controler_actives(donnees, codif)
 
     pays, msg = detecter_pays(nom, codes)
     if msg:
@@ -282,7 +368,7 @@ def _periode(v, freq: str):
         return parse_trimestre(v)
     if est_annee(v):
         return pd.Period(int(float(v)), freq="Y") if freq == "Annuelle" else pd.NaT
-    d = pd.NaT if isinstance(v, (int, float)) else pd.to_datetime(v, errors="coerce")
+    d = lire_date(v)
     return pd.NaT if pd.isna(d) else d.to_period(FREQ_PERIODE[freq])
 
 
@@ -306,9 +392,10 @@ def detecter_frequence(valeurs: pd.Series) -> str | None:
 def lire_tableau(contenu: bytes, feuille: str, freq: str | None = None) -> tuple:
     """Tableau « période en première colonne, une série par colonne suivante ».
 
-    Retourne (DataFrame indexé par période et sans trou, fréquence).
+    Retourne (DataFrame indexé par période et sans trou, fréquence). Les messages à
+    afficher sont dans l'attribut attrs["avertissements"] du tableau.
     """
-    df = pd.read_excel(io.BytesIO(contenu), sheet_name=feuille, engine="openpyxl")
+    df = lire_feuille(contenu, feuille)
     if df.shape[1] < 2:
         raise ValueError(f"La feuille « {feuille} » doit contenir une colonne de dates "
                          "et au moins une colonne de valeurs.")
@@ -324,10 +411,18 @@ def lire_tableau(contenu: bytes, feuille: str, freq: str | None = None) -> tuple
                          f"« {trouvee.lower()} », alors que la fréquence « {freq.lower()} » "
                          "est attendue.")
     code = FREQ_PERIODE[trouvee]
-    vals = df.iloc[:, 1:].apply(pd.to_numeric, errors="coerce")
-    vals = vals.loc[:, vals.notna().any().values
-                    & ~vals.columns.str.startswith("Unnamed")]
-    vals.index = pd.PeriodIndex([_periode(v, trouvee) for v in df.iloc[:, 0]], freq=code)
+    periodes = pd.PeriodIndex([_periode(v, trouvee) for v in df.iloc[:, 0]], freq=code)
+    vals = df.iloc[:, 1:]
+    vals = vals.loc[:, ~vals.columns.str.startswith("Unnamed")]
+    vals, avert = convertir(vals, [str(v)[:10] for v in df.iloc[:, 0]])
+    vides = [c for c, plein in zip(vals.columns, vals.notna().any()) if not plein]
+    if vides:
+        avert.append("Colonnes sans aucun nombre, ignorées : " + citer(vides) + ".")
+    vals = vals.loc[:, vals.notna().any().values]
+    vals.index = periodes
+    if vals.index.isna().any():
+        avert.append("Lignes ignorées, car leur date n'est pas reconnue : "
+                     + citer(df.iloc[:, 0][np.asarray(vals.index.isna())]) + ".")
     vals = vals[vals.index.notna()]
     if vals.empty or vals.shape[1] == 0:
         raise ValueError(f"La feuille « {feuille} » ne contient aucune valeur numérique.")
@@ -337,7 +432,13 @@ def lire_tableau(contenu: bytes, feuille: str, freq: str | None = None) -> tuple
     vals = vals.sort_index()
     pleines = np.flatnonzero(vals.notna().any(axis=1))
     vals = vals.iloc[pleines[0]:pleines[-1] + 1]
-    return vals.reindex(pd.period_range(vals.index[0], vals.index[-1], freq=code)), trouvee
+    tout = pd.period_range(vals.index[0], vals.index[-1], freq=code)
+    absentes = tout.difference(vals.index)
+    if len(absentes):
+        avert.append("Périodes absentes, laissées vides : " + citer(absentes) + ".")
+    vals = vals.reindex(tout)
+    vals.attrs["avertissements"] = avert
+    return vals, trouvee
 
 
 def pays_du_libelle(texte) -> str | None:
@@ -355,7 +456,7 @@ def lire_pib_annuel(contenu: bytes, feuille: str) -> pd.DataFrame:
 
     Retourne un DataFrame indexé par année, une colonne par code pays.
     """
-    df = pd.read_excel(io.BytesIO(contenu), sheet_name=feuille, engine="openpyxl")
+    df = lire_feuille(contenu, feuille)
     df = df.dropna(how="all").dropna(axis=1, how="all")
     if df.shape[1] < 2:
         raise ValueError(f"La feuille « {feuille} » ne contient pas de tableau de PIB.")
@@ -374,4 +475,7 @@ def lire_pib_annuel(contenu: bytes, feuille: str) -> pd.DataFrame:
     if t.columns.has_duplicates:
         raise ValueError("Plusieurs séries de PIB pour un même pays : "
                          + ", ".join(sorted(set(t.columns[t.columns.duplicated()]))))
-    return t.apply(pd.to_numeric, errors="coerce").dropna(how="all").sort_index()
+    t, avert = convertir(t, list(t.index))
+    t = t.dropna(how="all").sort_index()
+    t.attrs["avertissements"] = avert
+    return t

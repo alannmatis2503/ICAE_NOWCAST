@@ -23,9 +23,15 @@ from config import APP_DIR, CLOUD_MODE, COUNTRY_CODES
 
 ENTITES = COUNTRY_CODES + ["CEMAC"]
 LONGUEUR_MIN = 8
-MAX_ECHECS, DUREE_BLOCAGE = 5, 60          # tentatives, secondes
+# Essais de connexion : (nombre, durée en secondes), par poste puis pour le compte entier.
+# La limite par poste évite qu'un visiteur bloque l'administrateur en se trompant exprès.
+LIMITE_POSTE, LIMITE_COMPTE = (5, 60), (50, 600)
+TROP_SIMPLES = {"password", "motdepasse", "administrateur", "azertyuiop", "qwertyuiop", "azerty123",
+                "qwerty123", "password1", "motdepasse1", "beac2026", "icae2026"}
 _verrou = threading.Lock()
-_echecs = {}                               # {identifiant: (nombre, date du dernier échec)}
+_verrou_essais = threading.Lock()
+_calculs = threading.Semaphore(2)          # une empreinte demande 16 Mo de mémoire
+_essais = {}                               # {(identifiant, poste ou None): [dates des essais]}
 
 
 def chemin_comptes() -> Path:
@@ -83,6 +89,13 @@ def _controler(identifiant: str, mot_de_passe: str | None) -> str:
     return identifiant
 
 
+def _refuser_trop_simple(mot_de_passe: str, identifiant: str) -> None:
+    m = mot_de_passe.lower()
+    if m in TROP_SIMPLES or m.isdigit() or len(set(m)) < 4 or identifiant in m:
+        raise ValueError("Mot de passe trop simple : évitez les suites de chiffres, les mots courants "
+                         "et l'identifiant. Une phrase courte convient bien.")
+
+
 def comptes() -> dict:
     """{identifiant: {nom, admin, entites}}, sans les empreintes."""
     return {k: {c: v[c] for c in ("nom", "admin", "entites")} for k, v in _lire().items()}
@@ -92,6 +105,8 @@ def enregistrer(identifiant: str, nom: str, entites: list, admin: bool = False,
                 mot_de_passe: str | None = None) -> str:
     """Crée ou modifie un compte. Mot de passe None : inchangé."""
     identifiant = _controler(identifiant, mot_de_passe)
+    if mot_de_passe is not None:
+        _refuser_trop_simple(mot_de_passe, identifiant)
     with _verrou:
         tous = _lire()
         ancien = tous.get(identifiant)
@@ -128,24 +143,53 @@ def supprimer(identifiant: str) -> None:
         _ecrire(tous)
 
 
-def verifier(identifiant: str, mot_de_passe: str) -> bool:
-    """Vrai si le mot de passe est correct. Lève ValueError si le compte est bloqué."""
-    identifiant = str(identifiant).strip().lower()
-    n, quand = _echecs.get(identifiant, (0, 0.0))
-    if n >= MAX_ECHECS:
-        reste = DUREE_BLOCAGE - (time.time() - quand)
-        if reste > 0:
-            raise ValueError(f"Trop de tentatives. Réessayez dans {int(reste) + 1} s.")
-        n = 0
+def _reserver_essai(identifiant: str, poste: str) -> float:
+    """Compte l'essai AVANT de vérifier le mot de passe : des essais simultanés comptent tous.
+
+    Lève ValueError si une limite est atteinte. Retourne la date de l'essai.
+    """
+    t = time.time()
+    with _verrou_essais:
+        for cle in [c for c, d in _essais.items() if t - d[-1] > LIMITE_COMPTE[1]]:
+            del _essais[cle]
+        cles = [((identifiant, poste), *LIMITE_POSTE), ((identifiant, None), *LIMITE_COMPTE)]
+        for cle, maximum, duree in cles:
+            recents = [x for x in _essais.get(cle, []) if t - x < duree]
+            if len(recents) >= maximum:
+                raise ValueError("Trop de tentatives. Réessayez dans "
+                                 f"{int(duree - (t - recents[0])) + 1} s.")
+        for cle, _, duree in cles:
+            _essais[cle] = [x for x in _essais.get(cle, []) if t - x < duree] + [t]
+    return t
+
+
+def verifier(identifiant: str, mot_de_passe: str, poste: str = "") -> bool:
+    """Vrai si le mot de passe est correct. Lève ValueError après trop d'essais.
+
+    poste : adresse du visiteur, si elle est connue.
+    """
+    identifiant = str(identifiant).strip().lower()[:40]
+    t = _reserver_essai(identifiant, poste)
     compte = _lire().get(identifiant)
     # Même durée de calcul que le compte existe ou non
     attendu = compte["empreinte"] if compte else "0" * 128
-    calcule = _empreinte(mot_de_passe, compte["sel"] if compte else "00" * 16)
+    with _calculs:
+        calcule = _empreinte(mot_de_passe[:200], compte["sel"] if compte else "00" * 16)
     if hmac.compare_digest(attendu, calcule) and compte:
-        _echecs.pop(identifiant, None)
+        with _verrou_essais:
+            _essais.pop((identifiant, poste), None)
+            reste = [x for x in _essais.get((identifiant, None), []) if x != t]
+            _essais[(identifiant, None)] = reste
+            if not reste:
+                del _essais[(identifiant, None)]
         return True
-    _echecs[identifiant] = (n + 1, time.time())
     return False
+
+
+def jeton(identifiant: str | None) -> str | None:
+    """Marque du mot de passe actuel : elle change avec lui, ce qui ferme les sessions ouvertes."""
+    compte = _lire().get(identifiant) if identifiant else None
+    return hashlib.sha256(compte["empreinte"].encode()).hexdigest() if compte else None
 
 
 def droits(identifiant: str | None) -> dict | None:

@@ -1,5 +1,6 @@
 # Versions avec lesquelles l'application a été testée (Python 3.12)
-streamlit==1.52.2
+streamlit==1.54.0
+tornado>=6.6.2
 pandas==2.3.3
 numpy==2.2.0
 scipy==1.17.1

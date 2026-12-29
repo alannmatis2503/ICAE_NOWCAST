@@ -35,6 +35,10 @@ http://localhost:8501.
 À la première ouverture, créez le compte administrateur, puis les autres comptes dans **Gestion des
 accès**.
 
+L'application ne répond qu'à ce poste. Pour la partager depuis un serveur :
+`streamlit run app.py --server.address=0.0.0.0`. Les comptes ne protègent les données que dans ce cas,
+ou en ligne : sur son propre poste, chacun peut créer le compte administrateur.
+
 ARIMA est facultatif : `pip install pmdarima`.
 
 ## Réglages (variables d'environnement)
@@ -69,7 +73,7 @@ config.py     Chemins, pays, secteurs, poids, couleurs
 core/         Calculs : ICAE, trimestres, CEMAC, prévisions, désagrégation, nowcast, rédaction, accès
 io_utils/     Lecture des classeurs, exports Excel en formules, notes Word
 ui/           État partagé entre modules, graphiques, connexion
-pages/        Une page par module
+ecrans/       Une page par module
 tests/        Tests automatiques
 Dockerfile    Mise en ligne sur Hugging Face
 ```

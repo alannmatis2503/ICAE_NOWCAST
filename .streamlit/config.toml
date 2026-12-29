@@ -4,6 +4,8 @@ primaryColor = "#1F4E79"
 
 [server]
 maxUploadSize = 50
+# L'application n'est ouverte qu'à ce poste. Pour un serveur partagé : --server.address=0.0.0.0
+address = "localhost"
 
 [browser]
 gatherUsageStats = false

@@ -63,6 +63,8 @@ def charger_pib(pays: str) -> tuple | None:
                            index=list(lues).index(avec[0]) if avec else 0,
                            format_func=lambda x: f"{x} ({lues[x][1].lower()})")
     t, freq = lues[feuille]
+    for a in t.attrs["avertissements"]:
+        st.warning(a)
     cols, trouvees = list(t.columns), du_pays_choisi(feuille)
     col = c2.selectbox("Série du PIB", cols, key=f"m3_pib_c_{k}_{feuille}_{pays}",
                        index=cols.index(trouvees[0]) if trouvees

@@ -44,7 +44,9 @@ with st.form(f"compte_{choix}_{n}"):
         try:
             if creation and ident.strip().lower() in comptes:
                 raise ValueError("Cet identifiant existe déjà.")
-            acces.enregistrer(ident, nom, entites, admin, mdp or None)
+            enregistre = acces.enregistrer(ident, nom, entites, admin, mdp or None)
+            if enregistre == st.session_state["utilisateur"]:
+                st.session_state["jeton"] = acces.jeton(enregistre)     # reste connecté
             st.session_state["_n_acces"] = n + 1
             st.session_state["_message_acces"] = f"✅ Compte « {ident} » enregistré."
             st.rerun()
@@ -70,6 +72,6 @@ if CLOUD_MODE:
         st.code(acces.exporter(), language=None, wrap_lines=True)
 
 st.info("Ces droits limitent ce que chacun peut faire **dans l'application**. Ils ne protègent "
-        "pas les fichiers Excel eux-mêmes : si l'application est installée sur le poste de "
-        "chaque utilisateur, le dossier des classeurs doit être protégé par Windows ou par "
-        "le réseau. Pour un vrai cloisonnement, installez-la sur un seul serveur.")
+        "pas les fichiers Excel eux-mêmes. Si chacun installe l'application sur son poste, "
+        "il peut s'y créer un compte administrateur : protégez alors le dossier des classeurs "
+        "avec Windows ou le réseau. Pour un vrai cloisonnement, installez-la sur un seul serveur.")

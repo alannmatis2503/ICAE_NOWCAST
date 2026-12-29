@@ -82,6 +82,8 @@ def page_desagregation() -> None:
     except ValueError as e:
         st.error(f"❌ Lecture impossible : {e}")
         return
+    for a in an.attrs["avertissements"]:
+        st.warning(a)
     an.index = an.index.year
     with st.expander("Voir les données"):
         st.dataframe(an, width="stretch")

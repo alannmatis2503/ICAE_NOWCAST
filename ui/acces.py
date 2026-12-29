@@ -3,12 +3,28 @@ import streamlit as st
 
 from config import CLOUD_MODE, nom_pays
 from core import acces
+from ui import envois
 
 
 def _connecter(identifiant: str) -> None:
     # Aucune donnée de la session précédente ne doit rester visible
     st.session_state.clear()
     st.session_state["utilisateur"] = identifiant
+    st.session_state["jeton"] = acces.jeton(identifiant)
+    envois.autoriser()
+
+
+def deconnecter() -> None:
+    st.session_state.clear()
+    envois.interdire()
+
+
+def _poste() -> str:
+    """Adresse du visiteur, telle que la transmet le serveur ; vide si elle est inconnue."""
+    try:
+        return str(st.context.headers.get("X-Forwarded-For") or st.context.ip_address or "")[:200]
+    except Exception:
+        return ""
 
 
 def _premier_compte() -> None:
@@ -45,7 +61,7 @@ def _formulaire_connexion() -> None:
         mdp = st.text_input("Mot de passe", type="password")
         if st.form_submit_button("Se connecter", type="primary"):
             try:
-                if acces.verifier(ident, mdp):
+                if acces.verifier(ident, mdp, _poste()):
                     _connecter(ident.strip().lower())
                     st.rerun()
                 st.error("Identifiant ou mot de passe incorrect.")
@@ -56,7 +72,12 @@ def _formulaire_connexion() -> None:
 
 def exiger_connexion() -> dict:
     """Droits de l'utilisateur connecté. Affiche la connexion et s'arrête sinon."""
-    droits = acces.droits(st.session_state.get("utilisateur"))
+    utilisateur = st.session_state.get("utilisateur")
+    droits = acces.droits(utilisateur)
+    if droits is not None and acces.jeton(utilisateur) != st.session_state.get("jeton"):
+        deconnecter()                    # mot de passe changé depuis l'ouverture de la session
+        droits = None
+        st.info("Le mot de passe de ce compte a changé. Connectez-vous de nouveau.")
     if droits is None:
         try:
             existe = bool(acces.comptes())

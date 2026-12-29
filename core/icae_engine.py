@@ -2,6 +2,8 @@
 import numpy as np
 import pandas as pd
 from config import SYM_FACTOR, I_INIT, DENOM_FLOOR, SIGMA_FLOOR, SUM_M_CAP
+from core.controles import citer, exiger_mois_consecutifs
+from core.periodes import mois_annee
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -159,6 +161,7 @@ def run_icae_pipeline(donnees: pd.DataFrame, priors: pd.Series,
     dict avec toutes les étapes intermédiaires et le résultat final
     """
     dates = pd.to_datetime(donnees["Date"])
+    exiger_mois_consecutifs(dates)
     if base_rows is None:
         positions = np.flatnonzero((dates.dt.year == base_year).values)
         if len(positions) < 3:
@@ -207,6 +210,15 @@ def run_icae_pipeline(donnees: pd.DataFrame, priors: pd.Series,
     # Étape 4 : Indice récursif
     I = calc_I_recursive(sum_m, I0=I_INIT, start_idx=start_pos)
 
+    manque = np.flatnonzero(I.iloc[start_pos:n_utile].isna().values)
+    if len(manque):
+        t = start_pos + int(manque[0])
+        cause = weights["m"].iloc[t].abs().idxmax()
+        raise ValueError(
+            f"l'indice ne peut pas être calculé à partir de {mois_annee(dates.iloc[t])}, à cause de la "
+            f"variable {cause} (changement de signe ou valeur proche de zéro). Vérifiez cette valeur, "
+            "ou passez la variable au statut « Inactif ».")
+
     # Étape 5 : Normalisation
     # Le premier mois ne fait qu'amorcer l'indice : il n'a pas de taux de croissance
     # et n'est pas publié (comme dans les classeurs de référence).
@@ -236,8 +248,20 @@ def run_icae_pipeline(donnees: pd.DataFrame, priors: pd.Series,
         "rolling_window": rolling_window,
         "sigma": sigma if sigma_mode != "rolling" else None,
         "n_utile": n_utile,
+        # Variables actives sans poids : aucun écart-type sur l'année de base
+        "ecartees": ([c for c in active_cols if not weights["pond_finale"][c] > 0]
+                     if sigma_mode != "rolling" else []),
         "points": points,
     }
+
+
+def message_ecartees(results: dict) -> str | None:
+    """Avertissement si des variables actives n'ont aucun poids dans l'indice."""
+    if not results["ecartees"]:
+        return None
+    return (f"Variables actives sans poids dans l'indice : {citer(results['ecartees'])}. Elles n'ont "
+            f"pas de variation mesurable en {results['base_year']}, l'année de base (données absentes "
+            "ou constantes).")
 
 
 # ────────────────────────────────────────────────────────────────────────────

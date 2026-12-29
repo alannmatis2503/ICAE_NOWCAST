@@ -345,9 +345,9 @@ def afficher(ctx: dict) -> None:
                     f"ICAE_{ctx['pays']}_Series_Prolongees.xlsx", lambda: excel_pays(d),
                     f"m2_icae_{ctx['pays']}", d["version"])
     if c2.button("🔮 Aller au Nowcast", key="m2_vers_m3"):
-        st.switch_page("pages/3_nowcast.py")
+        st.switch_page("ecrans/3_nowcast.py")
     if c3.button("📋 Aller aux rapports", key="m2_vers_m5"):
-        st.switch_page("pages/5_rapports.py")
+        st.switch_page("ecrans/5_rapports.py")
 
 
 st.title("📈 Module 2 — Prévisions")

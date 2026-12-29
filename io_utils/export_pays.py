@@ -11,12 +11,12 @@ import pandas as pd
 
 from config import COUNTRY_NAMES
 from core.icae_engine import SIGMA_FLOOR, fixed_sigma
-from core.periodes import label_trimestre
+from core.periodes import label_trimestre, lire_date
 from core.quarterly import contributions_sectorielles
 from openpyxl.utils import column_index_from_string as ord_col
 
 from io_utils.classeur import (
-    Classeur, FOND_PREVISION, L, POLICE_PREVISION, copier_style)
+    Classeur, FOND_PREVISION, L, POLICE_PREVISION, copier_style, derniere_ligne)
 
 L0 = 16                 # ligne de CALCUL_ICAE du premier mois
 F_DATE = r"yyyy\-mm"
@@ -42,7 +42,7 @@ def _maj_codification(cl: Classeur, codif: pd.DataFrame) -> tuple:
         cl.val(ws, 1, col["stat"], "Statut")
         copier_style(ws.cell(1, col["prior"]), ws.cell(1, col["stat"]))
     lignes = {}
-    for i in range(2, ws.max_row + 1):
+    for i in range(2, derniere_ligne(ws, col["code"]) + 1):
         code = str(ws.cell(i, col["code"]).value or "").strip()
         if code:
             lignes[code] = i
@@ -64,10 +64,14 @@ def _maj_donnees(cl: Classeur, feuille: str, donnees: pd.DataFrame, codif: pd.Da
     for r in codif.itertuples():
         cols[r.Code] = entetes.get(str(r.Label).strip(), entetes.get(r.Code))
     lignes = {}
-    for i in range(2, ws.max_row + 1):
-        d = pd.to_datetime(ws.cell(i, 1).value, errors="coerce")
+    for i in range(2, derniere_ligne(ws) + 1):
+        brut = ws.cell(i, 1).value
+        d = lire_date(brut)
         if pd.notna(d):
+            d = d.replace(day=1).normalize()
             lignes[d] = i
+            if brut != d:                # date en texte ou en fin de mois : même date que l'application
+                cl.val(ws, i, 1, d, F_DATE)
     derniere = max(lignes.values())
     for n, d in enumerate(donnees["Date"]):
         nouvelle = d not in lignes
@@ -83,6 +87,10 @@ def _maj_donnees(cl: Classeur, feuille: str, donnees: pd.DataFrame, codif: pd.Da
                 copier_style(ws.cell(lignes[d] - 1, col), c)
                 if est_prevue:
                     c.fill, c.font = FOND_PREVISION, POLICE_PREVISION
+            elif isinstance(ws.cell(lignes[d], col).value, str) and \
+                    ws.cell(lignes[d], col).data_type != "f":
+                # Nombre écrit en texte : converti, sinon Excel l'ignorerait
+                cl.val(ws, lignes[d], col, donnees[code].iat[n])
     return lignes, cols
 
 
@@ -132,7 +140,7 @@ def ecrire_classeur_pays(source: bytes, calcul: dict, codification: pd.DataFrame
     fin = L0 + n - 1
     c_sm, c_ind, c_base, c_ic, c_ga, c_gt = range(nv + 3, nv + 9)
     a, z = "B", L(nv + 1)
-    max_avant = ws.max_row
+    max_avant = derniere_ligne(ws)
     cl.effacer(ws, L0)
     if fin > max_avant and max_avant > L0 + 1:
         _etendre_styles(ws, max_avant - 1, max_avant + 1, fin, c_gt)
@@ -228,7 +236,7 @@ def ecrire_classeur_pays(source: bytes, calcul: dict, codification: pd.DataFrame
 
     # ════════════════ Contrib : contributions à Σm ════════════════
     wc = cl.feuille("Contrib")
-    max_avant = wc.max_row
+    max_avant = derniere_ligne(wc)
     m2 = (res["weights"]["m"] / 100.0).reindex(columns=codes)
     m2 = m2.where(m2.notna(), (tcs2 * 0.0).where(tcs2.notna()))   # inactives : 0
     if glissant:                          # mois sans aucun σ calculable : vide
@@ -296,7 +304,7 @@ def ecrire_classeur_pays(source: bytes, calcul: dict, codification: pd.DataFrame
 
     # ════════════════ Resultats_Trim ════════════════
     wt = cl.feuille("Resultats_Trim")
-    max_avant = wt.max_row
+    max_avant = derniere_ligne(wt)
     modele_ent = wt.cell(1, 7)
     cl.effacer(wt, 1)
     nq = len(q)
@@ -356,7 +364,7 @@ def ecrire_classeur_pays(source: bytes, calcul: dict, codification: pd.DataFrame
                "lignes base": f"{b0}:{b1}",
                "première date": f"{dates[0]:%Y-%m-%d}",
                "dernière date": f"{dates[n - 1]:%Y-%m-%d}"}
-        for i in range(1, w.max_row + 1):
+        for i in range(1, derniere_ligne(w) + 1):
             t = str(w.cell(i, 1).value or "").strip().lower()
             for cle, v in maj.items():
                 if t.startswith(cle):
